@@ -108,7 +108,7 @@ jobs:
           "$QA_RUN_DIR/coverage/coverage.json" --baseline qa/coverage-baseline.json
       - name: Upload Python QA evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-${{ matrix.python-version }}-qa
           path: ${{ env.QA_RUN_DIR }}
@@ -152,7 +152,7 @@ jobs:
           > "$QA_RUN_DIR/platform-status.json"
       - name: Upload platform evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: platform-${{ matrix.os }}-qa
           path: ${{ env.QA_RUN_DIR }}
@@ -198,7 +198,7 @@ jobs:
           --junitxml="$QA_RUN_DIR/junit/safety.xml"
       - name: Upload safety evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: safety-contracts
           path: ${{ env.QA_RUN_DIR }}
@@ -234,7 +234,7 @@ jobs:
           --output "$QA_RUN_DIR/package"
       - name: Upload distribution evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reproducible-distributions
           path: ${{ env.QA_RUN_DIR }}
@@ -276,7 +276,7 @@ jobs:
         run: npm run test:ui:all
       - name: Upload browser and accessibility evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: browser-accessibility-qa
           path: ${{ env.QA_RUN_DIR }}
