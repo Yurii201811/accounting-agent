@@ -998,7 +998,7 @@ class EdgeWorkerPackageTests(unittest.TestCase):
             '{"a":"x y","b":["1.50"]}',
             normalize_advisory_payload_json(b'{"b": [1.50], "a": "x\\ny"}'),
         )
-        # No arithmetic rounding: long tokens and exponent forms are kept as written.
+        # No arithmetic rounding: long tokens keep every digit; exponent forms expand to plain decimals.
         self.assertEqual(
             '{"a":"1.23456789012345678901234567890123456789","b":"100000000000000000000"}',
             normalize_advisory_payload_json(
