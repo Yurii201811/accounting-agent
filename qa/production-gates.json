@@ -5,7 +5,7 @@
   "default_outcome": "pending",
   "threat_model_binding": {
     "repository": "sha256:e7c461de6f8bfd676a7ecb697b004d84d3f30b82258754fd278098a92a1ce766",
-    "version": "41064f2453dfce1b6b5293e533c4568f9da5f740"
+    "version": "70a7cfe7b845eb2349e7ec07043fff13a58706ca"
   },
   "required_control_documents": [
     "docs/security/threat-model.md",

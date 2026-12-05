@@ -323,7 +323,7 @@ failure, and no security boundary or accounting decision changes.
 - Notes: A repository document is not independent security assurance.
 
 Repository: sha256:e7c461de6f8bfd676a7ecb697b004d84d3f30b82258754fd278098a92a1ce766
-Version: 41064f2453dfce1b6b5293e533c4568f9da5f740
+Version: 70a7cfe7b845eb2349e7ec07043fff13a58706ca
 
 ## Regeneration policy
 
