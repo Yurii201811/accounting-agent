@@ -600,6 +600,8 @@ class FortnoxReadConnector(_BoundedReadConnector):
             )
         if total_pages < current_page:
             raise StrictReadDecodeError("Fortnox total pages cannot precede current page")
+        if current_page < total_pages and not records:
+            raise StrictReadDecodeError("Fortnox pagination must make forward progress")
         next_cursor = f"page:{current_page + 1}" if current_page < total_pages else None
         return ConnectorPage(
             provider_id=self.provider_id,

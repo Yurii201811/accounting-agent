@@ -991,6 +991,144 @@ class EdgeWorkerPackageTests(unittest.TestCase):
         self.assertNotIn("tools", request_body)
         self.assertNotIn("functions", request_body)
 
+    def test_normalize_advisory_payload_json_rejects_unsafe_payloads(self) -> None:
+        from accounting_agent.edge_worker.contracts import normalize_advisory_payload_json
+
+        self.assertEqual(
+            '{"a":"x y","b":["1.50"]}',
+            normalize_advisory_payload_json(b'{"b": [1.50], "a": "x\\ny"}'),
+        )
+        # No arithmetic rounding: long tokens and exponent forms are kept as written.
+        self.assertEqual(
+            '{"a":"1.23456789012345678901234567890123456789","b":"100000000000000000000"}',
+            normalize_advisory_payload_json(
+                '{"a": 1.23456789012345678901234567890123456789, "b": 1e+20}'
+            ),
+        )
+        for bad in (
+            123,
+            None,
+            "not json",
+            b"\xff\xfe",
+            '{"a": 1, "a": 2}',
+            "[1, 2]",
+            '{"a": 1e999999999}',
+            '{"a": "bad\\u0000nul"}',
+            '{"bad\\nkey": 1}',
+        ):
+            with self.subTest(payload=bad), self.assertRaises(ValueError):
+                normalize_advisory_payload_json(bad)
+
+    def test_runtime_prompt_states_canonical_json_constraints_and_normalizes_model_payloads(
+        self,
+    ) -> None:
+        from accounting_agent import edge_worker
+        from accounting_agent.model_runtime import LocalModelInvocationError
+
+        job = edge_worker.EdgeAdvisoryJobV1(**self._job_kwargs())
+        signer = edge_worker.LocalEd25519Signer(
+            key_reference="fixture",
+            private_key_bytes=b"\x01" * 32,
+        )
+        captured_bodies: list[dict[str, object]] = []
+
+        def run_with_content(content: str) -> object:
+            def opener(request: object, *, timeout: float) -> _FakeResponse:
+                captured_bodies.append(json.loads(request.data.decode("utf-8")))
+                return _FakeResponse(
+                    {
+                        "model": "qwen3:4b",
+                        "done": True,
+                        "message": {"role": "assistant", "content": content},
+                    }
+                )
+
+            return edge_worker.run_edge_advisory_job(
+                job=job,
+                signer=signer,
+                endpoint="http://127.0.0.1:11434",
+                allow_local_invocation=True,
+                opener=opener,
+                clock=lambda: datetime(2026, 7, 12, 11, 30, tzinfo=UTC),
+            )
+
+        float_signed = run_with_content('{"amount": 125.5, "decision": "human_review"}')
+        float_verified = edge_worker.verify_signed_edge_result(
+            float_signed,
+            signer.public_verifier(),
+            expected_job=job,
+            replay_guard=edge_worker.LocalEdgeReplayGuard(),
+        )
+        self.assertEqual(float_verified.payload, {"amount": "125.5", "decision": "human_review"})
+
+        system_prompt = captured_bodies[0]["messages"][0]["content"].lower()  # type: ignore[index]
+        self.assertIn("floating-point", system_prompt)
+        self.assertIn("control character", system_prompt)
+
+        multiline_signed = run_with_content(
+            json.dumps(
+                {
+                    "decision": "human_review",
+                    "explanation": "Line 1.\nLine 2.\r\nLine 3.",
+                }
+            )
+        )
+        multiline_verified = edge_worker.verify_signed_edge_result(
+            multiline_signed,
+            signer.public_verifier(),
+            expected_job=job,
+            replay_guard=edge_worker.LocalEdgeReplayGuard(),
+        )
+        self.assertEqual(
+            multiline_verified.payload,
+            {
+                "decision": "human_review",
+                "explanation": "Line 1. Line 2. Line 3.",
+            },
+        )
+
+        nested_signed = run_with_content(
+            json.dumps(
+                {
+                    "decision": "human_review",
+                    "lines": [
+                        {"amount": 10.25, "note": "Row 1\nchecked"},
+                        {"tax": 2.5, "tags": ["vat\t25"]},
+                    ],
+                    "meta": {"confidence": 0.95},
+                }
+            )
+        )
+        nested_verified = edge_worker.verify_signed_edge_result(
+            nested_signed,
+            signer.public_verifier(),
+            expected_job=job,
+            replay_guard=edge_worker.LocalEdgeReplayGuard(),
+        )
+        self.assertEqual(
+            nested_verified.payload,
+            {
+                "decision": "human_review",
+                "lines": [
+                    {"amount": "10.25", "note": "Row 1 checked"},
+                    {"tax": "2.5", "tags": ["vat 25"]},
+                ],
+                "meta": {"confidence": "0.95"},
+            },
+        )
+
+        for unsafe_content in (
+            json.dumps({"decision": "human_review", "note": "bad\x00null"}),
+            json.dumps({"decision": "human_review", "note": "bidi\u202eoverride"}),
+            json.dumps({"bad\nkey": "value"}),
+        ):
+            with self.subTest(unsafe_content=unsafe_content):
+                with self.assertRaisesRegex(
+                    LocalModelInvocationError,
+                    "non_canonical_advisory_payload",
+                ):
+                    run_with_content(unsafe_content)
+
     def test_authority_manifest_is_fixed_to_local_advice_with_empty_tools(self) -> None:
         from accounting_agent import edge_worker
 

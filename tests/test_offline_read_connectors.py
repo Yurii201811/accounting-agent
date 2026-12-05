@@ -996,6 +996,68 @@ class FortnoxOfflineReadConnectorTests(unittest.TestCase):
                 )
             )
 
+    def test_rejects_empty_nonterminal_pages_and_allows_empty_final_page(self) -> None:
+        for total_resources in (0, 50):
+            with self.subTest(total_resources=total_resources):
+                forged = _raw_response(
+                    "fortnox",
+                    "fortnox.accounts.v1",
+                    {
+                        "Accounts": [],
+                        "MetaInformation": {
+                            "@CurrentPage": 1,
+                            "@TotalPages": 100,
+                            "@TotalResources": total_resources,
+                        },
+                    },
+                )
+                connector = FortnoxReadConnector(
+                    self.connection,
+                    _RecordingSemanticTransport(
+                        (forged,),
+                        connection=self.connection,
+                    ),
+                )
+                with self.assertRaisesRegex(StrictReadDecodeError, "forward progress"):
+                    connector.read_page(
+                        ConnectorReadRequest(
+                            self.connection.binding,
+                            "accounts",
+                            cursor="page:1",
+                            page_size=25,
+                        )
+                    )
+
+        empty_final = _raw_response(
+            "fortnox",
+            "fortnox.accounts.v1",
+            {
+                "Accounts": [],
+                "MetaInformation": {
+                    "@CurrentPage": 1,
+                    "@TotalPages": 1,
+                    "@TotalResources": 0,
+                },
+            },
+        )
+        connector = FortnoxReadConnector(
+            self.connection,
+            _RecordingSemanticTransport(
+                (empty_final,),
+                connection=self.connection,
+            ),
+        )
+        page = connector.read_page(
+            ConnectorReadRequest(
+                self.connection.binding,
+                "accounts",
+                cursor="page:1",
+                page_size=25,
+            )
+        )
+        self.assertEqual((), page.records)
+        self.assertIsNone(page.next_cursor)
+
 
 class NetSuiteOfflineReadConnectorTests(unittest.TestCase):
     def setUp(self) -> None:

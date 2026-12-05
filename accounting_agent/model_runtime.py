@@ -594,8 +594,10 @@ class LocalOpenAICompatibleAdvisoryResult:
 
 _OLLAMA_ADVISORY_SYSTEM: Final = (
     "You are an advisory accounting assistant. Use only the supplied facts. "
-    "Return one strict JSON object. Never approve, post, pay, file, send, delete, "
-    "change settings, or claim that an action was executed. Human review and "
+    "Return one strict JSON object. Never use floating-point numbers (use integers "
+    "in minor units or decimal strings) and never include control characters such as "
+    "newlines or tabs inside JSON strings. Never approve, post, pay, file, send, "
+    "delete, change settings, or claim that an action was executed. Human review and "
     "deterministic accounting controls remain authoritative."
 )
 

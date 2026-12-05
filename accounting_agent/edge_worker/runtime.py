@@ -13,12 +13,17 @@ from accounting_agent.contracts._wire import (
     require_utc_datetime,
 )
 from accounting_agent.model_runtime import (
+    LocalModelInvocationError,
     ProviderId,
     invoke_local_openai_compatible_advisory,
     invoke_ollama_advisory,
 )
 
-from .contracts import EdgeAdvisoryJobV1, EdgeAdvisoryResultV1
+from .contracts import (
+    EdgeAdvisoryJobV1,
+    EdgeAdvisoryResultV1,
+    normalize_advisory_payload_json,
+)
 from .signing import EdgeResultSigner, SignedEdgeAdvisoryResultV1, sign_edge_result
 
 
@@ -125,14 +130,22 @@ def run_edge_advisory_job(
     if provider_result.latency_ms > job.budget.timeout_seconds * 1_000:
         raise EdgeJobBudgetExceeded("edge provider result exceeded the timeout budget")
 
+    try:
+        normalized_payload_json = normalize_advisory_payload_json(provider_result.payload_json)
+    except ValueError as error:
+        raise LocalModelInvocationError("non_canonical_advisory_payload") from error
+    if len(normalized_payload_json.encode("utf-8")) > job.budget.max_response_bytes:
+        raise EdgeJobBudgetExceeded("edge provider result exceeded the response budget")
+
     completed_at = clock()
     require_utc_datetime(completed_at, "clock result")
     if completed_at >= job.deadline:
         raise EdgeJobExpired("edge advisory job exceeded its deadline")
+    normalized_payload_hash = hashlib.sha256(normalized_payload_json.encode("utf-8")).hexdigest()
     result_identity = hashlib.sha256(
         (
             job.canonical_digest
-            + provider_result.payload_hash
+            + normalized_payload_hash
             + datetime_to_wire(completed_at)
         ).encode("utf-8")
     ).hexdigest()
@@ -151,7 +164,7 @@ def run_edge_advisory_job(
         purpose=job.purpose,
         data_classification=job.data_classification,
         prompt_sha256=job.prompt_sha256,
-        payload_json=provider_result.payload_json,
+        payload_json=normalized_payload_json,
         latency_ms=provider_result.latency_ms,
         endpoint=provider_result.endpoint,
         completed_at=completed_at,

@@ -955,6 +955,64 @@ class ContractValidatorCoverageTests(unittest.TestCase):
                 created_at=datetime(2026, 1, 4, 9, 1, tzinfo=UTC),
             )
 
+    def test_manifest_requires_malware_scan_on_original_bytes_before_content_processing(
+        self,
+    ) -> None:
+        base = _history()
+        for pre_scan_action, out_hash in (
+            (ProcessingAction.FORMAT_MIGRATED, _hash("b")),
+            (ProcessingAction.OCR_COMPLETED, _hash("b")),
+            (ProcessingAction.OCR_COMPLETED, _hash("a")),
+        ):
+            with self.subTest(action=pre_scan_action, out_hash=out_hash):
+                unsafe_history = (
+                    base[0],
+                    ArchiveProcessingEntry(
+                        sequence=2,
+                        action=pre_scan_action,
+                        occurred_at=datetime(2026, 1, 2, 9, 1, tzinfo=UTC),
+                        actor_id="worker-001",
+                        processor="content-processor",
+                        processor_version="1.0.0",
+                        input_sha256=_hash("a"),
+                        output_sha256=out_hash,
+                    ),
+                    ArchiveProcessingEntry(
+                        sequence=3,
+                        action=ProcessingAction.MALWARE_SCANNED,
+                        occurred_at=datetime(2026, 1, 2, 9, 2, tzinfo=UTC),
+                        actor_id="worker-001",
+                        processor="malware-scanner",
+                        processor_version="2026.01",
+                        input_sha256=out_hash,
+                        output_sha256=out_hash,
+                    ),
+                    ArchiveProcessingEntry(
+                        sequence=4,
+                        action=ProcessingAction.ARCHIVE_ACCEPTED,
+                        occurred_at=datetime(2026, 1, 2, 9, 3, tzinfo=UTC),
+                        actor_id="archive-001",
+                        processor="archive-policy",
+                        processor_version="se-2026.1",
+                        input_sha256=out_hash,
+                        output_sha256=out_hash,
+                    ),
+                )
+                with self.assertRaisesRegex(ValueError, "malware scan"):
+                    _manifest(
+                        processing_history=unsafe_history,
+                        presentation_sha256=out_hash,
+                    )
+
+        safe_migrated = (
+            base[0],
+            base[1],
+            replace(base[2], action=ProcessingAction.FORMAT_MIGRATED),
+            base[3],
+        )
+        manifest = _manifest(processing_history=safe_migrated)
+        self.assertEqual(manifest.presentation_sha256, _hash("b"))
+
     def test_manifest_match_and_successor_failure_paths(self) -> None:
         manifest = _manifest()
         with self.assertRaisesRegex(ValueError, "document must"):
@@ -972,6 +1030,56 @@ class ContractValidatorCoverageTests(unittest.TestCase):
                 legal_hold_state=LegalHoldState.RELEASED,
                 created_at=datetime(2026, 1, 4, 9, 1, tzinfo=UTC),
             ).assert_matches_document(_document())
+
+    def test_manifest_match_rejects_weakened_legal_hold_and_allows_equal_or_stricter_holds(
+        self,
+    ) -> None:
+        active_doc = _document(legal_hold_state=LegalHoldState.ACTIVE)
+        released_manifest = _manifest(
+            document_record_sha256=active_doc.canonical_sha256(),
+            processing_history=_history(legal_hold_state=LegalHoldState.RELEASED),
+            legal_hold_state=LegalHoldState.RELEASED,
+            created_at=datetime(2026, 1, 4, 9, 1, tzinfo=UTC),
+        )
+        with self.assertRaisesRegex(ValueError, "active document legal hold"):
+            released_manifest.assert_matches_document(active_doc)
+
+        none_manifest_for_active = _manifest(
+            document_record_sha256=active_doc.canonical_sha256(),
+            processing_history=_history(legal_hold_state=LegalHoldState.NONE),
+            legal_hold_state=LegalHoldState.NONE,
+        )
+        with self.assertRaises(ValueError):
+            none_manifest_for_active.assert_matches_document(active_doc)
+
+        released_doc = _document(legal_hold_state=LegalHoldState.RELEASED)
+        none_manifest_for_released = _manifest(
+            document_record_sha256=released_doc.canonical_sha256(),
+            processing_history=_history(legal_hold_state=LegalHoldState.NONE),
+            legal_hold_state=LegalHoldState.NONE,
+        )
+        with self.assertRaisesRegex(ValueError, "cannot regress to none"):
+            none_manifest_for_released.assert_matches_document(released_doc)
+
+        for doc_hold, manifest_hold in (
+            (LegalHoldState.NONE, LegalHoldState.NONE),
+            (LegalHoldState.NONE, LegalHoldState.ACTIVE),
+            (LegalHoldState.ACTIVE, LegalHoldState.ACTIVE),
+            (LegalHoldState.RELEASED, LegalHoldState.RELEASED),
+            (LegalHoldState.RELEASED, LegalHoldState.ACTIVE),
+        ):
+            with self.subTest(doc_hold=doc_hold, manifest_hold=manifest_hold):
+                doc = _document(legal_hold_state=doc_hold)
+                candidate = _manifest(
+                    document_record_sha256=doc.canonical_sha256(),
+                    processing_history=_history(legal_hold_state=manifest_hold),
+                    legal_hold_state=manifest_hold,
+                    created_at=datetime(2026, 1, 4, 9, 1, tzinfo=UTC),
+                )
+                candidate.assert_matches_document(doc)
+
+    def test_manifest_successor_failure_paths(self) -> None:
+        manifest = _manifest()
 
         with self.assertRaisesRegex(ValueError, "previous must"):
             manifest.assert_successor_of(  # type: ignore[arg-type]

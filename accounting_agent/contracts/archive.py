@@ -732,10 +732,24 @@ class ArchiveManifestV1:
             raise ValueError("processing_history must include MALWARE_SCANNED")
         if ProcessingAction.ARCHIVE_ACCEPTED not in actions:
             raise ValueError("processing_history must include ARCHIVE_ACCEPTED")
-        if actions.index(ProcessingAction.MALWARE_SCANNED) > actions.index(
-            ProcessingAction.ARCHIVE_ACCEPTED
-        ):
+        scan_index = actions.index(ProcessingAction.MALWARE_SCANNED)
+        if scan_index > actions.index(ProcessingAction.ARCHIVE_ACCEPTED):
             raise ValueError("malware scan must precede archive acceptance")
+        content_actions = {
+            ProcessingAction.TEXT_EXTRACTED,
+            ProcessingAction.OCR_COMPLETED,
+            ProcessingAction.PRESENTATION_CREATED,
+            ProcessingAction.FORMAT_MIGRATED,
+        }
+        scan_entry = self.processing_history[scan_index]
+        if (
+            scan_entry.input_sha256 != self.original_sha256
+            or scan_entry.output_sha256 != self.original_sha256
+            or any(action in content_actions for action in actions[:scan_index])
+        ):
+            raise ValueError(
+                "malware scan must attest original bytes before any content processing"
+            )
 
     def _validate_legal_hold_evidence(self) -> None:
         hold_actions = tuple(
@@ -872,6 +886,11 @@ class ArchiveManifestV1:
         if self.retain_until < document.retain_until:
             raise ValueError("archive retention cannot be shorter than document retention")
         _validate_legal_hold_transition(document.legal_hold_state, self.legal_hold_state)
+        if (
+            document.legal_hold_state is LegalHoldState.ACTIVE
+            and self.legal_hold_state is not LegalHoldState.ACTIVE
+        ):
+            raise ValueError("archive manifest cannot weaken an active document legal hold")
 
     def assert_successor_of(
         self,
