@@ -10,6 +10,37 @@ from typing import Any, Mapping
 from accounting_agent.jurisdictions import get_currency_spec
 
 
+def _amount(value: Any, field_name: str = "amount_minor") -> None:
+    if type(value) is not int:
+        raise ValueError(f"{field_name} must be an integer in minor units")
+
+
+def _identifier(value: Any, label: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} identifiers must be non-empty strings")
+    if value != value.strip():
+        raise ValueError(f"{label} identifiers must not have surrounding whitespace")
+
+
+def _date(value: Any, field_name: str = "date") -> date:
+    try:
+        parsed = date.fromisoformat(value)
+    except (TypeError, ValueError):
+        parsed = None
+    if parsed is None or parsed.isoformat() != value:
+        raise ValueError(f"{field_name} must be a valid YYYY-MM-DD date")
+    return parsed
+
+
+def _text(data: Mapping[str, Any], key: str, default: str = "") -> str:
+    value = data.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be text")
+    return value
+
+
 class MatchTargetType(str, Enum):
     CUSTOMER_INVOICE = "customer_invoice"
     SUPPLIER_INVOICE = "supplier_invoice"
@@ -29,19 +60,21 @@ class BankTransaction:
     source: str
 
     def __post_init__(self) -> None:
+        _identifier(self.transaction_id, "Bank transaction")
+        _amount(self.amount_minor)
         object.__setattr__(self, "currency", _supported_currency(self.currency))
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "BankTransaction":
         return cls(
-            transaction_id=str(data["transaction_id"]),
-            date=date.fromisoformat(str(data["date"])),
-            amount_minor=int(data["amount_minor"]),
+            transaction_id=data.get("transaction_id"),
+            date=_date(data.get("date")),
+            amount_minor=data.get("amount_minor"),
             currency=data.get("currency"),
-            counterparty=str(data.get("counterparty") or ""),
-            reference=str(data.get("reference") or ""),
-            bank_account=str(data.get("bank_account") or ""),
-            source=str(data.get("source") or "fixture"),
+            counterparty=_text(data, "counterparty"),
+            reference=_text(data, "reference"),
+            bank_account=_text(data, "bank_account"),
+            source=_text(data, "source", "fixture"),
         )
 
     @property
@@ -86,38 +119,47 @@ class MatchTarget:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        _identifier(self.target_id, "Open item")
+        _amount(self.amount_minor)
+        if self.remaining_amount_minor is not None:
+            _amount(self.remaining_amount_minor, "remaining_amount_minor")
+        if not isinstance(self.counterparty_known, bool):
+            raise ValueError("counterparty_known must be a boolean")
+        if not isinstance(self.metadata, Mapping):
+            raise ValueError("metadata must be an object")
+        if not isinstance(self.metadata.get("bank_details_changed", False), bool):
+            raise ValueError("metadata.bank_details_changed must be a boolean")
+        references = self.metadata.get("alternate_references", ())
+        if not isinstance(references, (list, tuple)) or not all(
+            isinstance(ref, str) and ref.strip() for ref in references
+        ):
+            raise ValueError("metadata.alternate_references must contain non-empty strings")
         object.__setattr__(self, "currency", _supported_currency(self.currency))
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "MatchTarget":
         due_date = data.get("due_date")
+        try:
+            target_type = MatchTargetType(data.get("target_type"))
+        except ValueError as exc:
+            raise ValueError("target_type must identify a supported open item type") from exc
         return cls(
-            target_id=str(data["target_id"]),
-            target_type=MatchTargetType(str(data["target_type"])),
-            date=date.fromisoformat(str(data["date"])),
-            due_date=date.fromisoformat(str(due_date)) if due_date else None,
-            amount_minor=int(data["amount_minor"]),
-            remaining_amount_minor=(
-                int(data["remaining_amount_minor"])
-                if data.get("remaining_amount_minor") is not None
-                else None
-            ),
+            target_id=data.get("target_id"),
+            target_type=target_type,
+            date=_date(data.get("date")),
+            due_date=_date(due_date, "due_date") if due_date is not None else None,
+            amount_minor=data.get("amount_minor"),
+            remaining_amount_minor=data.get("remaining_amount_minor"),
             currency=data.get("currency"),
-            counterparty=str(data.get("counterparty") or ""),
-            reference=str(data.get("reference") or ""),
-            counterparty_id=(
-                str(data["counterparty_id"])
-                if data.get("counterparty_id") is not None
-                else None
-            ),
-            counterparty_known=bool(data.get("counterparty_known", True)),
-            bank_account=(
-                str(data["bank_account"]) if data.get("bank_account") is not None else None
-            ),
-            source=str(data.get("source") or "fixture"),
-            description=str(data.get("description") or ""),
-            status=str(data.get("status") or "open"),
-            metadata=dict(data.get("metadata") or {}),
+            counterparty=_text(data, "counterparty"),
+            reference=_text(data, "reference"),
+            counterparty_id=_text(data, "counterparty_id") or None,
+            counterparty_known=data.get("counterparty_known", False),
+            bank_account=_text(data, "bank_account") or None,
+            source=_text(data, "source", "fixture"),
+            description=_text(data, "description"),
+            status=_text(data, "status", "open"),
+            metadata=data.get("metadata", {}),
         )
 
     @property

@@ -10,7 +10,8 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from accounting_agent.local_system import LocalAccountingSystem, sample_bundle
+from accounting_agent.local_json import read_json_object
+from accounting_agent.local_system import LocalAccountingSystem, StaleReview, sample_bundle
 from accounting_agent.operations_cockpit import (
     ReviewContext, _bank_review_facts, _build_review_queues, _collect_review_items,
     _guided_review_reason, _prioritized_review_items, _review_amount, _supplier_review_facts,
@@ -117,11 +118,9 @@ def create_server(data_dir: str | Path, *, port: int = 8767) -> ThreadingHTTPSer
                     if not 0 < length <= MAX_BODY_BYTES:
                         self._json(413, {"error": "A request must contain JSON and stay below 2 MB."})
                         return
-                    payload = json.loads(self.rfile.read(length), parse_constant=lambda value: (_ for _ in ()).throw(ValueError("Non-finite JSON numbers are invalid")))
-                    if not isinstance(payload, dict):
-                        raise ValueError("A JSON object is required")
-                except (ValueError, UnicodeError):
-                    self._json(400, {"error": "The request is not valid JSON."})
+                    payload = read_json_object(self.rfile.read(length))
+                except ValueError as exc:
+                    self._json(400, {"error": str(exc)})
                     return
             else:
                 payload = {}
@@ -151,6 +150,10 @@ def create_server(data_dir: str | Path, *, port: int = 8767) -> ThreadingHTTPSer
                         self._send(200, destination.read_bytes(), "application/zip", download="accounting-workspace.zip")
                 elif not write and route == ["api", "sample"]:
                     self._json(200, sample_bundle(), download="synthetic-accounting-bundle.json")
+                elif write and route == ["api", "intake", "preview"]:
+                    if set(payload) != {"bundle"}:
+                        raise ValueError("Preview requires only the bundle")
+                    self._json(200, system.preview_bundle(payload["bundle"]))
                 elif route == ["api", "runs"]:
                     if write:
                         if set(payload) - {"bundle", "request_key"}:
@@ -188,6 +191,8 @@ def create_server(data_dir: str | Path, *, port: int = 8767) -> ThreadingHTTPSer
                 self._json(404, {"error": "This run or case was not found."})
             except (ValueError, TypeError) as exc:
                 self._json(400, {"error": str(exc)})
+            except StaleReview as exc:
+                self._json(409, {"code": "stale_review", "error": str(exc)})
             except RuntimeError as exc:
                 self._json(409, {"error": str(exc)})
             except Exception:

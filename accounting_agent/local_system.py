@@ -8,10 +8,8 @@ messages, payments, filings, or live accounting writes.
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import os
-import re
 import sqlite3
 import tempfile
 import time
@@ -26,22 +24,27 @@ from accounting_agent.bank_reconciliation import (
     BankTransaction,
     MatchTarget,
 )
-from accounting_agent.client_identity import canonical_client_id
-from accounting_agent.local_locks import try_run_lease
 from accounting_agent.fake_client_dry_run import build_fake_client_month
+from accounting_agent.local_evidence import REVIEW_OUTCOMES, integrity_errors
+from accounting_agent.local_intake import (
+    SCHEMA_VERSION, SYNTHETIC_CLIENT_ID, SYNTHETIC_ENTITY_ID, inspect_bundle, validate_bundle,
+)
+from accounting_agent.local_json import (
+    canonical_json as _canonical_json, hash_payload as _hash_payload, sha256_text as _sha256_text,
+)
+from accounting_agent.local_locks import try_run_lease
 from accounting_agent.supplier_invoice import SupplierInvoicePipeline
-from accounting_agent.supplier_invoice.extraction import extract_invoice_fields
 
 
-SCHEMA_VERSION = 1
 DATABASE_SCHEMA_VERSION = 1
-SYNTHETIC_CLIENT_ID = "synthetic_client"
-SYNTHETIC_ENTITY_ID = "synthetic_entity"
-REVIEW_OUTCOMES = frozenset({"reviewed", "needs_changes", "rejected"})
 
 
 class LocalSystemConflict(RuntimeError):
     """Raised for idempotency or optimistic-concurrency conflicts."""
+
+
+class StaleReview(LocalSystemConflict):
+    """Another assessment has been saved since the case was opened."""
 
 
 class LocalSystemSchemaError(RuntimeError):
@@ -60,6 +63,20 @@ class LocalAccountingSystem:
 
     def sample_bundle(self) -> dict[str, Any]:
         return sample_bundle()
+
+    def preview_bundle(self, bundle: dict[str, Any]) -> dict[str, Any]:
+        """Check intake and locate the latest identical completed run, without saving."""
+        report = inspect_bundle(bundle)
+        if report["valid"]:
+            with self._session() as connection:
+                match = connection.execute(
+                    """SELECT run_id, created_at FROM runs
+                       WHERE bundle_hash = ? AND status = 'completed'
+                       ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+                    (report["bundle_hash"],),
+                ).fetchone()
+            report["matching_run"] = dict(match) if match else None
+        return report
 
     def health(self) -> dict[str, Any]:
         """Check database readiness without changing runs or exposing evidence."""
@@ -146,7 +163,7 @@ class LocalAccountingSystem:
             return self.get_run(run_id)
 
         try:
-            validated = _validate_bundle(canonical_bundle)
+            validated = validate_bundle(canonical_bundle)
             case_rows = self._process_bundle(run_id, validated)
             for attempt in range(3):
                 try:
@@ -242,11 +259,13 @@ class LocalAccountingSystem:
                 """
                 SELECT r.run_id, r.name, r.client_id, r.entity_id, r.created_at,
                        r.updated_at, r.status, r.error, r.bundle_hash,
-                       COUNT(c.case_id) AS case_count
+                       COUNT(c.case_id) AS case_count,
+                       COUNT(CASE WHEN c.review_status = 'unreviewed' THEN 1 END) AS pending_count,
+                       COUNT(CASE WHEN c.review_status = 'needs_changes' THEN 1 END) AS changes_count
                 FROM runs AS r
                 LEFT JOIN cases AS c ON c.run_id = r.run_id
                 GROUP BY r.run_id
-                ORDER BY r.created_at DESC, r.run_id DESC
+                ORDER BY r.created_at DESC, r.rowid DESC
                 """
             ).fetchall()
         return [
@@ -261,6 +280,8 @@ class LocalAccountingSystem:
                 "error": row["error"],
                 "bundle_hash": row["bundle_hash"],
                 "case_count": int(row["case_count"]),
+                "pending_count": int(row["pending_count"]),
+                "changes_count": int(row["changes_count"]),
             }
             for row in rows
         ]
@@ -332,7 +353,7 @@ class LocalAccountingSystem:
             if row is None:
                 raise KeyError(case_id)
             if int(row["review_revision"]) != expected_revision:
-                raise LocalSystemConflict("review revision has changed")
+                raise StaleReview("A newer review was saved. Read it before saving your note.")
             if row["policy_mode"] == "forbidden" and outcome == "reviewed":
                 raise ValueError("a forbidden case cannot be marked reviewed")
             revision = expected_revision + 1
@@ -427,17 +448,13 @@ class LocalAccountingSystem:
             "reviews": reviews,
             "audit": audit,
         }
-        integrity_errors = _integrity_errors(
-            bundle_json=row["bundle_json"],
-            bundle_hash=row["bundle_hash"],
-            cases=cases,
-            reviews=reviews,
-            audit=audit,
-            run_id=run_id,
-            run_status=run["status"],
-        )
-        payload["integrity_verified"] = not integrity_errors
-        payload["integrity_errors"] = integrity_errors
+        errors = integrity_errors(payload)
+        if _sha256_text(row["bundle_json"]) != row["bundle_hash"] and "bundle_hash_mismatch" not in errors:
+            errors.append("bundle_hash_mismatch")
+        if audit and audit[0]["payload"].get("request_key") != row["request_key"]:
+            errors.append("request_key_mismatch")
+        payload["integrity_verified"] = not errors
+        payload["integrity_errors"] = errors
         return {**payload, "content_hash": _hash_payload(payload)}
 
     def _process_bundle(
@@ -852,73 +869,6 @@ def sample_bundle() -> dict[str, Any]:
     }
 
 
-def _validate_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
-    if bundle.get("schema_version") != SCHEMA_VERSION:
-        raise ValueError(f"schema_version must be {SCHEMA_VERSION}")
-    if bundle.get("synthetic") is not True:
-        raise ValueError("only explicitly synthetic bundles are accepted")
-    name = _required_text(bundle.get("name"), "name")
-    client_id = canonical_client_id(_required_text(bundle.get("client_id"), "client_id"))
-    entity_id = canonical_client_id(_required_text(bundle.get("entity_id"), "entity_id"))
-    if client_id != SYNTHETIC_CLIENT_ID or entity_id != SYNTHETIC_ENTITY_ID:
-        raise ValueError("bundle must use the fixed synthetic client and entity scopes")
-    evaluation_date = _required_text(bundle.get("evaluation_date"), "evaluation_date")
-    date.fromisoformat(evaluation_date)
-    supplier_invoices = _mapping_list(bundle.get("supplier_invoices"), "supplier_invoices")
-    bank_transactions = _mapping_list(bundle.get("bank_transactions"), "bank_transactions")
-    open_items = _mapping_list(bundle.get("open_items"), "open_items")
-    for name_, items in (
-        ("supplier_invoices", supplier_invoices),
-        ("bank_transactions", bank_transactions),
-        ("open_items", open_items),
-    ):
-        if len(items) > 200:
-            raise ValueError(f"{name_} must contain at most 200 items")
-    for fixture in supplier_invoices:
-        extract_invoice_fields(fixture)
-    for transaction in bank_transactions:
-        _require_integer(transaction.get("amount_minor"), "bank transaction amount_minor")
-    for target in open_items:
-        _require_integer(target.get("amount_minor"), "open item amount_minor")
-        if target.get("remaining_amount_minor") is not None:
-            _require_integer(
-                target["remaining_amount_minor"],
-                "open item remaining_amount_minor",
-            )
-    transactions = [BankTransaction.from_dict(item) for item in bank_transactions]
-    targets = [MatchTarget.from_dict(item) for item in open_items]
-    _validate_bank_identifiers(transactions, targets)
-    if not supplier_invoices and not bank_transactions:
-        raise ValueError("bundle must contain at least one synthetic accounting item")
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "synthetic": True,
-        "name": name,
-        "client_id": client_id,
-        "entity_id": entity_id,
-        "evaluation_date": evaluation_date,
-        "supplier_invoices": supplier_invoices,
-        "bank_transactions": bank_transactions,
-        "open_items": open_items,
-    }
-
-
-def _validate_bank_identifiers(
-    transactions: list[BankTransaction],
-    targets: list[MatchTarget],
-) -> None:
-    transaction_ids = [item.transaction_id for item in transactions]
-    target_ids = [item.target_id for item in targets]
-    for values, label in ((transaction_ids, "transaction"), (target_ids, "open item")):
-        if any(not value.strip() for value in values):
-            raise ValueError(f"{label} identifiers must be non-empty")
-        if len(values) != len(set(values)):
-            raise ValueError(f"{label} identifiers must be unique")
-    packet_keys = [re.sub(r"[^A-Za-z0-9_.-]+", "_", item).casefold() for item in transaction_ids]
-    if len(packet_keys) != len(set(packet_keys)):
-        raise ValueError("transaction identifiers must produce unique packet names")
-
-
 def _case_row(kind: str, packet: dict[str, Any]) -> dict[str, Any]:
     case_id = str(packet["case"]["case_id"])
     policy_mode = str(packet["policy_decision"]["mode"])
@@ -954,160 +904,20 @@ def _case_from_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _integrity_errors(
-    *,
-    bundle_json: str,
-    bundle_hash: str,
-    cases: list[dict[str, Any]],
-    reviews: list[dict[str, Any]],
-    audit: list[dict[str, Any]],
-    run_id: str,
-    run_status: str,
-) -> list[str]:
-    errors: list[str] = []
-    if _sha256_text(bundle_json) != bundle_hash:
-        errors.append("bundle_hash_mismatch")
-    for case in cases:
-        expected = _hash_payload(
-            {
-                "kind": case["kind"],
-                "case_id": case["case_id"],
-                "packet": case["packet"],
-            }
-        )
-        if expected != case["evidence_hash"]:
-            errors.append(f"case_evidence_hash_mismatch:{case['case_id']}")
-    for review in reviews:
-        material = {
-            "run_id": review["run_id"],
-            "case_id": review["case_id"],
-            "revision": int(review["revision"]),
-            "outcome": review["outcome"],
-            "note": review["note"],
-            "actor": review["actor"],
-            "evidence_hash": review["evidence_hash"],
-            "policy_mode": review["policy_mode"],
-            "decided_at": review["decided_at"],
-        }
-        if _hash_payload(material) != review["decision_hash"]:
-            errors.append(
-                f"review_decision_hash_mismatch:{review['case_id']}:{review['revision']}"
-            )
-    for event in audit:
-        material = {
-            "event_id": event["event_id"],
-            "run_id": run_id,
-            "case_id": event["case_id"],
-            "sequence": int(event["sequence"]),
-            "event_type": event["event_type"],
-            "payload": event["payload"],
-            "created_at": event["created_at"],
-        }
-        if _hash_payload(material) != event["event_hash"]:
-            errors.append(f"audit_event_hash_mismatch:{event['event_id']}")
-    # Hashes must agree with related records and the complete run lifecycle.
-    by_case = {case["case_id"]: case for case in cases}
-    for case in cases:
-        case_id = case["case_id"]
-        packet = case["packet"]
-        if packet.get("policy_decision", {}).get("mode") != case["policy_mode"]:
-            errors.append(f"case_policy_mismatch:{case_id}")
-        if packet.get("case", {}).get("case_id") != case_id:
-            errors.append(f"case_identity_mismatch:{case_id}")
-        history = sorted((r for r in reviews if r["case_id"] == case_id), key=lambda r: r["revision"])
-        if [r["revision"] for r in history] != list(range(1, len(history) + 1)):
-            errors.append(f"review_revision_gap:{case_id}")
-        expected_status = history[-1]["outcome"] if history else (
-            "not_required" if case["policy_mode"] == "draft_only" else "unreviewed")
-        if case["review_revision"] != len(history) or case["review_status"] != expected_status:
-            errors.append(f"case_review_state_mismatch:{case_id}")
-        if case["policy_mode"] == "forbidden" and (
-                case["review_status"] == "reviewed" or any(r["outcome"] == "reviewed" for r in history)):
-            errors.append(f"forbidden_case_reviewed:{case_id}")
-    for review in reviews:
-        case = by_case.get(review["case_id"])
-        if (case is None or review["run_id"] != run_id
-                or review["evidence_hash"] != case["evidence_hash"]
-                or review["policy_mode"] != case["policy_mode"]):
-            errors.append(f"review_evidence_binding_mismatch:{review['case_id']}:{review['revision']}")
-        events = [event for event in audit if event["event_type"] == "review_recorded"
-                  and event["case_id"] == review["case_id"]
-                  and event["payload"].get("decision_hash") == review["decision_hash"]]
-        if len(events) != 1 or any(events[0]["payload"].get(key) != review[key]
-                                  for key in ("revision", "outcome", "actor", "evidence_hash")):
-            errors.append(f"review_audit_mismatch:{review['case_id']}:{review['revision']}")
-    if [event["sequence"] for event in audit] != list(range(1, len(audit) + 1)):
-        errors.append("audit_sequence_gap")
-    starts = [e for e in audit if e["event_type"] == "run_created"]
-    if (len(starts) != 1 or not audit or audit[0]["event_type"] != "run_created"
-            or starts[0]["payload"].get("bundle_hash") != bundle_hash):
-        errors.append("run_creation_audit_mismatch")
-    terminal = [e for e in audit if e["event_type"] in {"run_completed", "run_failed", "run_interrupted"}]
-    if run_status == "processing":
-        if terminal or cases or reviews:
-            errors.append("processing_run_state_mismatch")
-    elif (run_status not in {"completed", "failed", "interrupted"} or len(terminal) != 1
-          or terminal[0]["event_type"] != f"run_{run_status}"):
-        errors.append("run_terminal_audit_mismatch")
-    elif run_status == "completed":
-        if terminal[0]["payload"].get("case_count") != len(cases):
-            errors.append("completed_case_count_mismatch")
-    elif cases or reviews:
-        errors.append("failed_run_has_cases")
-    review_hashes = {r["decision_hash"] for r in reviews}
-    for event in audit:
-        if event["event_type"] == "review_recorded" and (
-                event["case_id"] not in by_case or event["payload"].get("decision_hash") not in review_hashes):
-            errors.append(f"orphan_review_audit:{event['event_id']}")
-    return errors
-
-
-def _mapping_list(value: Any, name: str) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        raise ValueError(f"{name} must be a list")
-    if any(not isinstance(item, Mapping) for item in value):
-        raise ValueError(f"{name} must contain objects")
-    return [dict(item) for item in value]
-
-
 def _canonical_mapping(value: Any, name: str) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError(f"{name} must be an object")
     try:
-        return json.loads(_canonical_json(value))
+        return json.loads(_canonical_json(value).encode("utf-8"))
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{name} must contain only JSON values") from exc
 
 
 def _required_text(value: Any, name: str) -> str:
-    text = str(value or "").strip()
+    text = value.strip() if isinstance(value, str) else ""
     if not text:
         raise ValueError(f"{name} must be non-empty")
     return text
-
-
-def _require_integer(value: Any, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} must be an integer")
-    return value
-
-
-def _canonical_json(value: Any) -> str:
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
-
-
-def _hash_payload(value: Any) -> str:
-    return _sha256_text(_canonical_json(value))
-
-
-def _sha256_text(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def _utc_now() -> str:

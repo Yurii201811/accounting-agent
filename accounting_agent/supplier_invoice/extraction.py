@@ -4,6 +4,8 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from accounting_agent.jurisdictions import get_currency_spec
+
 
 REQUIRED_FIELDS = (
     "supplier_name",
@@ -39,7 +41,8 @@ def extract_invoice_fields(fixture: dict[str, Any]) -> dict[str, Any]:
     extracted.setdefault("field_confidence", {})
     extracted["supplier_org_number"] = normalize_org_number(extracted.get("supplier_org_number"))
     extracted["bankgiro"] = normalize_bankgiro(extracted.get("bankgiro"))
-    extracted["amounts"] = normalize_amounts(extracted.get("amounts", {}))
+    currency = str(extracted.get("currency") or "SEK").strip().upper()
+    extracted["amounts"] = normalize_amounts(extracted.get("amounts", {}), currency)
     if as_decimal(extracted.get("vat_rate")) is None:
         extracted["vat_rate"] = None
     extracted["missing_required_fields"] = missing_required_fields(extracted)
@@ -60,12 +63,9 @@ def normalize_bankgiro(value: str | None) -> str | None:
     return re.sub(r"\s+", "", value)
 
 
-def normalize_amounts(amounts: dict[str, Any]) -> dict[str, str | None]:
-    return {
-        "net": money(amounts.get("net")),
-        "vat": money(amounts.get("vat")),
-        "gross": money(amounts.get("gross")),
-    }
+def normalize_amounts(amounts: dict[str, Any], currency: str = "SEK") -> dict[str, str | None]:
+    digits = get_currency_spec(currency).minor_units
+    return {key: money(amounts.get(key), digits) for key in ("net", "vat", "gross")}
 
 
 def missing_required_fields(extracted: dict[str, Any]) -> list[str]:
@@ -90,12 +90,14 @@ def as_decimal(value: Any) -> Decimal | None:
     return decimal_value if decimal_value.is_finite() else None
 
 
-def money(value: Any) -> str | None:
+def money(value: Any, digits: int = 2) -> str | None:
+    """Represent the supplied amount exactly or leave the evidence missing."""
     decimal_value = as_decimal(value)
     if decimal_value is None:
         return None
     try:
-        return str(decimal_value.quantize(Decimal("0.01")))
+        normalized = decimal_value.quantize(Decimal(1).scaleb(-digits))
+        return str(normalized) if normalized == decimal_value else None
     except InvalidOperation:
         return None
 

@@ -158,7 +158,26 @@ def main(argv: list[str] | None = None) -> int:
     health = subparsers.add_parser("check-workspace", help="Check local workspace storage readiness.")
     health.add_argument("--data-dir", type=Path, default=Path(".local/system"))
 
+    for command, description in (
+        ("validate-bundle", "Check synthetic input without creating a run."),
+        ("verify-evidence", "Verify a downloaded evidence package without opening a workspace."),
+    ):
+        check = subparsers.add_parser(command, help=description)
+        check.add_argument("--input", type=Path, required=True, help="Local synthetic JSON file.")
+
     args = parser.parse_args(argv)
+    if args.command in {"validate-bundle", "verify-evidence"}:
+        from accounting_agent.local_evidence import verify_evidence
+        from accounting_agent.local_intake import inspect_bundle
+        from accounting_agent.local_json import read_json_object
+
+        try:
+            payload = read_json_object(args.input.read_bytes())
+            result = inspect_bundle(payload) if args.command == "validate-bundle" else verify_evidence(payload)
+        except (OSError, ValueError) as exc:
+            parser.exit(2, f"{args.command} failed: {exc}\n")
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("valid", result.get("integrity_verified")) else 2
     if args.command in {"backup-workspace", "restore-workspace", "check-workspace"}:
         from accounting_agent.local_maintenance import create_backup, restore_backup
         from accounting_agent.local_system import LocalAccountingSystem
