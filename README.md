@@ -20,14 +20,25 @@ Open **http://127.0.0.1:8767/**. The persistent application connects synthetic
 intake, supplier-invoice and bank-reconciliation pipelines, case evidence,
 local review records, run history, and an evidence export.
 
-1. Run the sample month, or download the sample format and import a synthetic
-   JSON bundle.
-2. Open a case to inspect amounts, risk findings, the accounting proposal, and
-   its saved source packet.
-3. Record a review, request changes, or reject the proposal. Review records
+1. Run the sample month or import a synthetic JSON bundle. Preview the row
+   counts and net bank movement per currency before saving an import. If the
+   same input has already been processed, you can reopen its reviews.
+2. Filter by work type, review status and policy. Use **Next pending** to
+   inspect the matching cases in priority order. Open the proposed journal or
+   bank match explanation alongside the source evidence.
+3. Record a review, request changes, or reject the proposal. If another tab
+   saved a newer review, load it while keeping your unsaved note. Reviews
    preserve the original accounting policy and never authorize execution.
-4. Export the run's input, cases, review history, and audit records as JSON.
-5. Restart with the same data directory to reopen the saved work.
+4. Export the input, cases, review history and audit records as JSON.
+5. Restart with the same data directory to reopen saved runs and case links.
+
+Check a synthetic file or a downloaded evidence package offline. Substitute
+your saved filenames. Both commands work without opening the workspace.
+
+```bash
+python3 -m accounting_agent.cli validate-bundle --input synthetic-accounting-bundle.json
+python3 -m accounting_agent.cli verify-evidence --input accounting-evidence-package.json
+```
 
 The server binds only to `127.0.0.1`; it is a local, single-user development
 system. Real-client processing and live financial integrations remain outside
@@ -44,7 +55,7 @@ python3 -m accounting_agent.cli serve --data-dir .local/restored --port 8767
 ```
 
 Run the complete local release gate with `python3 scripts/verify_release.py`.
-It records test, accounting-control, and JavaScript syntax results under
+It records Python tests, accounting controls, JavaScript syntax and queue tests under
 `.local/release-verification.json`. See [backup and release operations](docs/local_release_operations.md).
 
 Version 1 adds explicit legal-entity journals, evidence-bound approvals,

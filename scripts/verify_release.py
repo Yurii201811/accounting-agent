@@ -21,6 +21,7 @@ def main() -> int:
         "unit_and_integration_tests": [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
         "system_controls": [sys.executable, "-m", "accounting_agent.cli", "v1-system-check", "--json"],
         "javascript_syntax": ["node", "--check", "accounting_agent/static/system.js"],
+        "review_queue": ["node", "--test", "tests/review_queue.test.cjs"],
     }
     for name, command in commands.items():
         print(f"Checking {name}…", flush=True)

@@ -1,164 +1,646 @@
 "use strict";
-const $ = (id) => document.getElementById(id);
-const state = {token: "", run: null, selected: null, runs: [], busy: false, pending: null, dirty: false, loadVersion: 0};
-let exportUrl=null;
-let backupUrl=null;
-function clearBackup() { if(backupUrl) URL.revokeObjectURL(backupUrl); backupUrl=null; $("download-backup").hidden=true; $("backup-feedback").textContent=""; }
-function clearExport() { if(exportUrl) URL.revokeObjectURL(exportUrl); exportUrl=null; $("export-preview").hidden=true; $("export-json").textContent=""; }
-const labels = {unreviewed:"To review", not_required:"Prepared", reviewed:"Reviewed locally", needs_changes:"Needs changes", rejected:"Rejected"};
-const policies = {draft_only:"Draft only", auto_allowed:"Prepared", approval_required:"Review required", escalation_required:"Senior review required", forbidden:"Blocked"};
-const escapeHTML = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const dateText = (value) => { const date = new Date(value); return Number.isNaN(date.valueOf()) ? String(value || "") : date.toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"}); };
-const pathFor = (runId,caseId) => `/api/runs/${encodeURIComponent(runId)}` + (caseId ? `/cases/${encodeURIComponent(caseId)}` : "");
 
-function feedback(message,error=false) { $("feedback").textContent=message; $("feedback").dataset.error=String(error); }
-function busy(value) { state.busy=value; $("sample-run").disabled=value || !state.token; $("bundle-file").disabled=value || !state.token; $("refresh").disabled=value; $("backup-workspace").disabled=value || !state.token; $("workspace").setAttribute("aria-busy",String(value)); }
-async function api(url,body) {
-  const response=await fetch(url,body===undefined?{cache:"no-store"}:{method:"POST",headers:{"Content-Type":"application/json","X-Accounting-Session":state.token},body:JSON.stringify(body)});
-  const result=await response.json();
-  if(!response.ok) throw new Error(result.error || "The request could not complete.");
-  return result;
+const $ = id => document.getElementById(id);
+const state = {
+  token: "", run: null, selected: null, runs: [], busy: true, dirty: false,
+  pending: null, preview: null, visible: [], exportUrl: null, backupUrl: null,
+};
+const labels = {
+  unreviewed: "To review", not_required: "Prepared", reviewed: "Reviewed locally",
+  needs_changes: "Needs changes", rejected: "Rejected",
+};
+const policies = {
+  draft_only: "Draft only", auto_allowed: "Prepared", approval_required: "Review required",
+  escalation_required: "Senior review required", forbidden: "Blocked",
+};
+const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, c => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+}[c]));
+const pathFor = (runId, caseId) => `/api/runs/${encodeURIComponent(runId)}`
+  + (caseId ? `/cases/${encodeURIComponent(caseId)}` : "");
+function dateText(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf()) ? String(value || "")
+    : date.toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"});
 }
-function canLeave() { if(state.dirty) { feedback("Save the current review or clear its note before switching cases.",true); $("review-note")?.focus(); return false; } return true; }
-function renderHistory() {
-  $("run-history").innerHTML=state.runs.length ? state.runs.map(run=>`<button type="button" data-run="${escapeHTML(run.run_id)}" aria-current="${state.run?.run_id===run.run_id}"><span>${escapeHTML(run.name || "Accounting run")}</span><small>${escapeHTML(dateText(run.created_at))} · ${escapeHTML(run.status)}</small></button>`).join("") : '<p class="muted">No runs yet. Start with the sample month.</p>';
-  $("run-history").querySelectorAll("[data-run]").forEach(button=>button.addEventListener("click",()=>{ if(!state.busy && canLeave()) loadRun(button.dataset.run); }));
+
+function feedback(message, error = false) {
+  $("feedback").textContent = message;
+  $("feedback").dataset.error = String(error);
 }
-async function refreshHistory() { const result=await api("/api/runs"); state.runs=result.runs; renderHistory(); }
-async function loadRun(id) {
-  const version=++state.loadVersion;
-  busy(true); feedback("Loading the saved run…");
-  try { const run=await api(pathFor(id)); if(version!==state.loadVersion) return; state.run=run; state.selected=null; state.dirty=false; history.replaceState(null,"",`#run=${encodeURIComponent(id)}`); renderRun(); renderHistory(); feedback("Saved evidence loaded."); }
-  catch(error) { feedback(error.message,true); }
-  finally { if(version===state.loadVersion) busy(false); }
-}
-async function startRun(bundle) {
-  if(!canLeave() || state.busy) return;
-  clearBackup();
-  const serialized=JSON.stringify(bundle);
-  if(state.pending?.serialized!==serialized) state.pending={serialized,key:crypto.randomUUID()};
-  busy(true); feedback("Validating intake and preparing accounting and reconciliation proposals…");
-  try {
-    const run=await api("/api/runs",{bundle,request_key:state.pending.key});
-    state.run=run; state.selected=null; state.pending=null; state.dirty=false;
-    history.replaceState(null,"",`#run=${encodeURIComponent(run.run_id)}`);
-    $("case-search").value=""; $("case-filter").value="all";
-    renderRun(); await refreshHistory();
-    feedback(run.status==="failed" ? "The run stopped. Its failure and evidence are saved below." : "Processing complete. Review the cases, then export the evidence package.",run.status==="failed");
-  } catch(error) {
-    try { await refreshHistory(); } catch (_) { /* Preserve the original intake failure. */ }
-    feedback(`${error.message} Check Work history for the saved run status.`,true);
+
+function busy(value) {
+  state.busy = value;
+  for (const id of ["sample-run", "bundle-file", "refresh", "backup-workspace",
+    "cancel-import", "open-existing", "confirm-import"]) {
+    $(id).disabled = value || !state.token;
   }
-  finally { busy(false); $("bundle-file").value=""; }
+  if ($("review-fields")) $("review-fields").disabled = value;
+  $("export-run").disabled = value || state.run?.integrity_verified !== true;
+  $("workspace").setAttribute("aria-busy", String(value));
 }
-function casesSorted() {
-  const ranks={forbidden:0,escalation_required:1,approval_required:2,draft_only:3,auto_allowed:4};
-  return [...(state.run?.cases || [])].sort((a,b)=>(ranks[a.policy_mode]??5)-(ranks[b.policy_mode]??5) || String(a.presentation.reference).localeCompare(String(b.presentation.reference)));
+
+async function request(url, body) {
+  const response = await fetch(url, body === undefined ? {cache: "no-store"} : {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "X-Accounting-Session": state.token},
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const result = await response.json();
+    const error = new Error(result.error || "The request could not complete.");
+    error.code = result.code;
+    throw error;
+  }
+  return response;
 }
+
+async function api(url, body) {
+  return (await request(url, body)).json();
+}
+
+function canLeave() {
+  if (state.busy) return false;
+  if (!state.dirty) return true;
+  reviewFeedback("Save your review or clear its note before leaving this case.", true);
+  $("review-note").focus();
+  return false;
+}
+
+function clearBackup() {
+  if (state.backupUrl) URL.revokeObjectURL(state.backupUrl);
+  state.backupUrl = null;
+  $("download-backup").hidden = true;
+  $("download-backup").removeAttribute("href");
+  $("backup-feedback").textContent = "";
+}
+
+function clearExport() {
+  if (state.exportUrl) URL.revokeObjectURL(state.exportUrl);
+  state.exportUrl = null;
+  $("download-export").removeAttribute("href");
+  $("export-preview").hidden = true;
+  $("export-json").textContent = "";
+}
+
+function clearPreview() {
+  state.preview = null;
+  $("intake-preview").hidden = true;
+  $("intake-details").replaceChildren();
+}
+
+function locationForSelection() {
+  const params = new URLSearchParams({run: state.run.run_id});
+  if (state.selected) params.set("case", state.selected);
+  history.replaceState(null, "", "#" + params);
+}
+
+function renderHistory() {
+  $("run-history").innerHTML = state.runs.length ? state.runs.map(run => {
+    const summary = run.status === "completed"
+      ? `${run.case_count} ${run.case_count === 1 ? "case" : "cases"} · ${run.pending_count} to review${run.changes_count ? ` · ${run.changes_count} ${run.changes_count === 1 ? "needs" : "need"} changes` : ""}`
+      : run.status;
+    return `<button type="button" data-run="${escapeHTML(run.run_id)}" aria-current="${state.run?.run_id === run.run_id}">
+      <span>${escapeHTML(run.name || "Accounting run")}</span>
+      <small>${escapeHTML(dateText(run.created_at))}</small><small>${escapeHTML(summary)}</small>
+    </button>`;
+  }).join("") : '<p class="muted">No saved runs yet.</p>';
+}
+
+async function refreshHistory() {
+  state.runs = (await api("/api/runs")).runs;
+  renderHistory();
+}
+
+function openRun(run) {
+  const switched = run.run_id !== state.run?.run_id;
+  state.run = run;
+  state.selected = null;
+  state.dirty = false;
+  if (switched || state.preview) resetFilters();
+  clearPreview();
+  locationForSelection();
+  renderRun();
+  renderHistory();
+}
+
+async function loadRun(id, caseId = null) {
+  if (!canLeave()) return;
+  busy(true);
+  feedback("Loading the saved run…");
+  try {
+    openRun(await api(pathFor(id)));
+    feedback("Saved evidence loaded.");
+  } catch (error) {
+    feedback(error.message, true);
+    return;
+  } finally {
+    busy(false);
+  }
+  if (caseId) await selectCase(caseId);
+}
+
+function showPreview(report, raw) {
+  state.preview = report.valid ? {raw, match: report.matching_run} : null;
+  $("intake-preview").hidden = false;
+  $("open-existing").hidden = !report.matching_run;
+  $("confirm-import").hidden = !report.valid;
+  $("confirm-import").textContent = report.matching_run ? "Create separate run" : "Start this run";
+  $("intake-title").textContent = report.valid ? report.name : "Correct the input before importing";
+  if (report.valid) {
+    const counts = report.counts;
+    $("intake-details").innerHTML = `
+      <p>As of ${escapeHTML(report.evaluation_date)} · ${counts.supplier_invoices} invoices ·
+        ${counts.bank_transactions} bank transactions · ${counts.open_items} open items</p>
+      ${report.bank_net.length ? `<p>Net bank movement · ${report.bank_net.map(escapeHTML).join(" · ")}</p>` : ""}
+      ${report.matching_run ? `<p class="warning">An identical bundle was saved on ${escapeHTML(dateText(report.matching_run.created_at))}.
+        Open it to keep the existing reviews. A separate run starts with no review notes.</p>` : ""}`;
+  } else {
+    $("intake-details").innerHTML = `<p>Nothing was saved. Array positions start at 0. Choose the corrected JSON file to check again.</p>
+      <ul class="issues">${report.issues.map(item => `<li><code>${escapeHTML(item.path)}</code> ${escapeHTML(item.message)}</li>`).join("")}</ul>`;
+  }
+  feedback(report.valid ? "Input checked. Review the summary before saving." : "Import needs correction.", !report.valid);
+  $("intake-title").focus();
+}
+
+async function previewFile(file) {
+  if (!file || !canLeave()) return;
+  busy(true);
+  clearPreview();
+  feedback("Checking the file without saving it…");
+  try {
+    if (file.size > 1800000) throw new Error("Use a synthetic JSON bundle up to 1.8 MB.");
+    const raw = new TextDecoder("utf-8", {fatal: true}).decode(await file.arrayBuffer());
+    // Parse only to validate the single value. Send the original JSON so duplicate
+    // keys and numeric precision reach the server unchanged.
+    JSON.parse(raw);
+    const report = await api("/api/intake/preview", `{"bundle":${raw}}`);
+    showPreview(report, raw);
+  } catch (error) {
+    feedback(`Could not check this bundle. ${error.message}`, true);
+  } finally {
+    busy(false);
+  }
+}
+
+async function startRun(raw) {
+  if (!canLeave()) return;
+  busy(true);
+  clearBackup();
+  clearExport();
+  feedback("Preparing proposals and checking policy…");
+  try {
+    const input = raw ?? await (await request("/api/sample")).text();
+    if (state.pending?.input !== input) state.pending = {input, key: crypto.randomUUID()};
+    const run = await api("/api/runs", `{"bundle":${input},"request_key":${JSON.stringify(state.pending.key)}}`);
+    state.pending = null;
+    openRun(run);
+    feedback(run.status === "completed" ? "Run saved. Select a case to review its evidence."
+      : `Saved run status · ${run.status}`, run.status !== "completed");
+  } catch (error) {
+    feedback(`${error.message} Check Work history for the saved status.`, true);
+  } finally {
+    try { await refreshHistory(); } catch (_) { feedback("Work history could not refresh. Use Refresh to retry.", true); }
+    busy(false);
+  }
+}
+
 function renderRun() {
   clearExport();
-  const run=state.run, cases=run.cases || [];
-  $("empty-workspace").hidden=true; $("active-run").hidden=false;
-  $("run-title").textContent=run.name || "Accounting run";
-  $("run-scope").textContent=`${run.client_id} · ${run.entity_id}`;
-  $("run-meta").textContent=`${dateText(run.created_at)} · ${run.status} · Saved locally`;
-  $("export-run").href=pathFor(run.run_id)+"/export";
-  const runError=run.integrity_verified===false?"Saved evidence is inconsistent. Reviews and exports are blocked; restore a verified backup.":run.error;
-  $("run-error").hidden=!runError; $("run-error").textContent=runError || "";
-  $("stat-total").textContent=cases.length;
-  $("stat-pending").textContent=cases.filter(c=>c.review_status==="unreviewed").length;
-  $("stat-drafts").textContent=cases.filter(c=>c.policy_mode==="draft_only" || c.policy_mode==="auto_allowed").length;
-  $("stat-changes").textContent=cases.filter(c=>c.review_status==="needs_changes").length;
-  renderCases(); renderAudit();
-  if(!state.selected) $("case-detail").innerHTML='<div class="detail-empty"><h3>Select a case</h3><p>Inspect the proposed accounting and record your local review here.</p></div>';
-}
-function renderCases() {
-  const query=$("case-search").value.trim().toLocaleLowerCase(), filter=$("case-filter").value;
-  const cases=casesSorted().filter(c=>{
-    const p=c.presentation;
-    const match=filter==="all" || (filter==="pending" && c.review_status==="unreviewed") || (filter==="drafts" && ["draft_only","auto_allowed"].includes(c.policy_mode)) || c.review_status===filter;
-    return match && `${p.party} ${p.reference} ${p.amount} ${p.title} ${c.case_id}`.toLocaleLowerCase().includes(query);
-  });
-  $("case-count").textContent=`${cases.length} of ${state.run.cases.length}`;
-  $("case-list").innerHTML=cases.length ? cases.map(c=>{
-    const p=c.presentation;
-    return `<button type="button" class="case-card" data-case="${escapeHTML(c.case_id)}" aria-current="${state.selected===c.case_id}"><span class="case-top"><strong>${escapeHTML(p.party || "Unidentified counterparty")}</strong><span class="case-amount">${escapeHTML(p.amount)}</span></span><span class="case-reference">${escapeHTML(p.reference || c.case_id)}</span><span class="case-reason">${escapeHTML(p.title)}</span><span class="case-tags"><span class="badge" data-severity="${escapeHTML(p.severity)}">${escapeHTML(policies[c.policy_mode] || c.policy_mode)}</span><span class="badge">${escapeHTML(labels[c.review_status] || c.review_status)}</span></span></button>`;
-  }).join("") : '<div class="no-cases">No cases match these filters. <button id="clear-cases" type="button" class="text-button">Clear filters</button></div>';
-  $("case-list").querySelectorAll("[data-case]").forEach(button=>button.addEventListener("click",()=>{ if(!state.busy && (state.selected===button.dataset.case || canLeave())) selectCase(button.dataset.case); }));
-  $("clear-cases")?.addEventListener("click",()=>{$("case-search").value="";$("case-filter").value="all";renderCases();$("case-search").focus();});
-}
-async function selectCase(id) {
-  if(state.dirty) return;
-  const runId=state.run.run_id; const version=++state.loadVersion;
-  try { const item=await api(pathFor(runId,id)); if(version!==state.loadVersion || state.run.run_id!==runId) return; state.selected=id; renderCases(); renderDetail(item); $("case-detail").focus({preventScroll:true}); feedback(`Case ${item.presentation.reference || item.case_id} loaded.`); if(innerWidth<1100) $("case-detail").scrollIntoView({block:"start"}); }
-  catch(error) { feedback(error.message,true); }
-}
-function renderDetail(item) {
-  const p=item.presentation;
-  const reviews=item.reviews || item.review_history || [];
-  const candidateTable=p.candidates.length ? `<table class="candidate-table"><caption>Tied candidates · none selected</caption><thead><tr><th scope="col">Reference</th><th scope="col">Score</th></tr></thead><tbody>${p.candidates.map(c=>`<tr><td>${escapeHTML(c.reference)}</td><td>${escapeHTML(c.score)}</td></tr>`).join("")}</tbody></table>` : "";
-  const rawRisks=item.packet?.risk?.flags || [];
-  const riskMessages=[...new Set(rawRisks.filter(r=>r && typeof r==="object" && r.message).map(r=>r.message))];
-  $("case-detail").innerHTML=`<div class="detail-heading"><span class="badge" data-severity="${escapeHTML(p.severity)}">${escapeHTML(policies[item.policy_mode] || item.policy_mode)}</span><h3>${escapeHTML(p.party || "Case evidence")}</h3><p class="muted">${escapeHTML(p.reference || item.case_id)} · ${item.kind==="bank_reconciliation"?"Bank transaction":"Supplier invoice"}</p>${p.amount?`<div class="detail-amount">${escapeHTML(p.amount)}</div>`:""}</div><div class="detail-body"><div class="decision"><strong>${escapeHTML(p.title)}</strong>${escapeHTML(p.reason)}</div><dl class="facts">${p.facts.map(f=>`<div><dt>${escapeHTML(f.label)}</dt><dd>${escapeHTML(f.value)}</dd></div>`).join("")}</dl>${candidateTable}${riskMessages.length?`<details><summary>All risk findings (${riskMessages.length})</summary><ul>${riskMessages.map(message=>`<li>${escapeHTML(message)}</li>`).join("")}</ul></details>`:""}<form id="review-form" class="review-form"><h4>Record a local review</h4><p>This records your assessment. Original policy gates remain in force; this does not approve an invoice or authorize execution.</p><label for="review-outcome">Outcome<select id="review-outcome">${item.policy_mode!=="forbidden"?'<option value="reviewed">Reviewed locally</option>':""}<option value="needs_changes">Needs changes</option><option value="rejected">Reject proposal</option></select></label><label for="review-note">Review note<textarea id="review-note" maxlength="2000" required placeholder="What did you verify, or what needs to change?"></textarea></label><button class="primary" id="save-review" type="submit">Save review</button><p>Recorded as local operator · revision ${escapeHTML(item.review_revision)}</p></form><div class="review-history"><h4>Saved review history</h4>${reviews.length?`<ul>${reviews.map(r=>`<li><strong>${escapeHTML(labels[r.outcome] || r.outcome)}</strong> · ${escapeHTML(dateText(r.decided_at || r.created_at))}<p>${escapeHTML(r.note)}</p></li>`).join("")}</ul>`:'<p>No review recorded for this case.</p>'}</div><details><summary>Source packet and accounting proposal</summary><pre>${escapeHTML(JSON.stringify(item.packet,null,2))}</pre></details><details><summary>Evidence identity</summary><p class="muted">SHA-256 of this saved case packet</p><pre>${escapeHTML(item.evidence_hash)}</pre></details></div>`;
-  if(item.integrity_verified===false) {
-    $("save-review").disabled=true;
-    feedback("Saved evidence is inconsistent. Review is blocked; restore a verified backup.",true);
+  const run = state.run;
+  $("empty-workspace").hidden = true;
+  $("active-run").hidden = false;
+  $("run-title").textContent = run.name || "Accounting run";
+  $("run-scope").textContent = `${run.client_id} · ${run.entity_id}`;
+  $("run-meta").textContent = `${dateText(run.created_at)} · ${run.status} · Saved locally`;
+  const error = run.integrity_verified === false
+    ? "Saved evidence is inconsistent. Reviews and exports are blocked. Restore a verified backup."
+    : run.error;
+  $("run-error").hidden = !error;
+  $("run-error").textContent = error || "";
+  $("run-work").hidden = !run.cases.length;
+  const totals = ReviewQueue.counts(run.cases);
+  for (const [name, count] of Object.entries(totals)) $(`stat-${name}`).textContent = count;
+  if (!state.selected) {
+    const groups = ["forbidden", "escalation_required", "approval_required"].map(policy => {
+      const count = run.cases.filter(c => c.review_status === "unreviewed" && c.policy_mode === policy).length;
+      return count ? `<button type="button" data-priority="${policy}">${policies[policy]}<strong>${count}</strong></button>` : "";
+    }).join("");
+    $("case-detail").innerHTML = `<div class="detail-empty">
+      <h3>${totals.pending ? "Pending reviews in this run" : "No pending reviews"}</h3>
+      <p>Select a case to inspect its evidence and proposal.</p>
+      ${groups ? `<div class="priority-groups">${groups}</div>` : ""}
+      ${totals.pending ? '<button type="button" id="first-pending" class="primary">Open next pending case</button>' : ""}</div>`;
+    $("first-pending")?.addEventListener("click", goToNext);
+    $("case-detail").querySelectorAll("[data-priority]").forEach(button => {
+      button.addEventListener("click", () => {
+        resetFilters("pending");
+        $("case-policy").value = button.dataset.priority;
+        renderCases();
+        $("case-list").querySelector("button")?.focus();
+      });
+    });
   }
-  if(["reviewed","needs_changes","rejected"].includes(item.review_status)) $("review-outcome").value=item.review_status;
-  $("review-note").addEventListener("input",()=>{state.dirty=!!$("review-note").value.trim();});
-  $("review-form").addEventListener("submit",async event=>{
-    event.preventDefault(); if(state.busy) return;
-    const note=$("review-note").value.trim(); if(!note) { feedback("Add a review note before saving.",true); $("review-note").focus(); return; }
-    const runId=state.run.run_id;
-    clearBackup();
-    busy(true); $("save-review").disabled=true; feedback("Saving review and audit event…");
-    try {
-      const updated=await api(pathFor(runId,item.case_id)+"/review",{outcome:$("review-outcome").value,note,expected_revision:item.review_revision});
-      state.dirty=false;
-      state.run.cases=state.run.cases.map(c=>c.case_id===updated.case_id?updated:c);
-      renderRun(); renderDetail(updated); $("save-review").focus();
-      feedback("Review saved with its evidence and audit record. Financial policy is unchanged.");
-      try { state.run=await api(pathFor(runId)); renderRun(); await refreshHistory(); }
-      catch (_) { feedback("Review saved. The overview could not refresh; use Refresh to reload it.",true); }
-    } catch(error) { feedback(error.message,true); $("save-review").disabled=false; }
-    finally { busy(false); }
+  renderCases();
+  renderAudit();
+}
+
+function filters() {
+  return {
+    query: $("case-search").value, status: $("case-filter").value,
+    kind: $("case-kind").value, policy: $("case-policy").value,
+  };
+}
+
+function resetFilters(stat = "total") {
+  $("case-search").value = "";
+  $("case-kind").value = "all";
+  $("case-filter").value = ({pending: "unreviewed", changes: "needs_changes"})[stat] || "all";
+  $("case-policy").value = stat === "drafts" ? "drafts" : "all";
+}
+
+function renderCases() {
+  const current = filters();
+  const cases = ReviewQueue.visible(state.run.cases, current);
+  const key = JSON.stringify([state.run.run_id, current]);
+  if (key !== state.queueKey) $("case-list").scrollTop = 0;
+  state.queueKey = key;
+  state.visible = cases;
+  const quickFilter = current.kind === "all" && !current.query.trim() && (
+    current.policy === "all" ? ({all: "total", unreviewed: "pending", needs_changes: "changes"})[current.status]
+      : current.policy === "drafts" && current.status === "all" ? "drafts" : null
+  );
+  document.querySelectorAll("[data-stat]").forEach(button => {
+    button.setAttribute("aria-pressed", String(quickFilter === button.dataset.stat));
+  });
+  $("case-count").textContent = `${cases.length} of ${state.run.cases.length}`;
+  const next = ReviewQueue.nextPending(cases, state.selected);
+  $("next-pending").disabled = !next;
+  if ($("first-pending")) $("first-pending").hidden = !next;
+  if ($("continue-review")) $("continue-review").hidden = !next;
+  if ($("outside-filter")) $("outside-filter").hidden = cases.some(c => state.selected === c.case_id);
+  $("case-list").innerHTML = cases.length ? cases.map(item => {
+    const p = item.presentation;
+    return `<button type="button" class="case-card" data-case="${escapeHTML(item.case_id)}" aria-current="${state.selected === item.case_id}">
+      <span class="case-top"><strong>${escapeHTML(p.party || "Unidentified counterparty")}</strong>
+        <span class="case-amount">${escapeHTML(p.amount)}</span></span>
+      <span class="case-reference">${item.kind === "supplier_invoice" ? "Invoice" : "Bank"} · ${escapeHTML(p.reference || item.case_id)}</span>
+      <span class="case-reason">${escapeHTML(p.title)}</span>
+      <span class="case-tags">${policyBadge(item)}
+        <span class="badge">${escapeHTML(labels[item.review_status])}</span></span></button>`;
+  }).join("") : `<div class="no-cases">No cases match these filters.
+    <button id="clear-cases" type="button" class="text-button">Clear filters</button></div>`;
+}
+
+function goToNext() {
+  const next = ReviewQueue.nextPending(state.visible, state.selected);
+  if (next) selectCase(next.case_id);
+}
+
+async function selectCase(id, draft = null) {
+  if (state.busy || (!draft && !canLeave())) return;
+  busy(true);
+  try {
+    const item = await api(pathFor(state.run.run_id, id));
+    const previous = state.run.cases.find(c => c.case_id === id);
+    if (draft || previous?.review_revision !== item.review_revision || !item.integrity_verified) {
+      // Another tab saved work. Refresh the whole queue and audit, not just this card.
+      clearBackup();
+      clearExport();
+      const latest = await api(pathFor(state.run.run_id));
+      if (latest.cases.find(c => c.case_id === id)?.review_revision !== item.review_revision) {
+        throw new Error("Another review just arrived. Load the case again.");
+      }
+      if (draft && (!latest.integrity_verified || !item.integrity_verified)) {
+        throw new Error("Evidence checks failed. Copy your note before restoring a verified backup.");
+      }
+      state.run = latest;
+      renderAudit();
+    }
+    state.selected = id;
+    mergeCase(item);
+    renderDetail(item, draft);
+    renderCases();
+    locationForSelection();
+    feedback(`Case ${item.presentation.reference || id} loaded.`);
+    const card = $("case-list").querySelector('[aria-current="true"]');
+    if (card) $("case-list").scrollTop = card.offsetTop;
+    if (draft) {
+      reviewFeedback("Latest review loaded. Compare the saved history with your retained note before saving again.");
+      $("history-title").focus();
+    } else {
+      $("case-detail").focus({preventScroll: true});
+      $("case-detail").scrollIntoView({block: "nearest"});
+    }
+  } catch (error) {
+    if (draft) reviewFeedback(error.message, true);
+    else feedback(error.message, true);
+  } finally {
+    busy(false);
+  }
+}
+
+function mergeCase(item) {
+  state.run.cases = state.run.cases.map(c => c.case_id === item.case_id ? item : c);
+  if (!item.integrity_verified) state.run.integrity_verified = false;
+  const totals = ReviewQueue.counts(state.run.cases);
+  for (const [key, count] of Object.entries(totals)) {
+    $(`stat-${key}`).textContent = count;
+  }
+  const historyItem = state.runs.find(run => run.run_id === state.run.run_id);
+  if (historyItem) {
+    historyItem.pending_count = totals.pending;
+    historyItem.changes_count = totals.changes;
+    renderHistory();
+  }
+}
+
+function policyBadge(item) {
+  return `<span class="badge" data-severity="${escapeHTML(item.presentation.severity)}">${escapeHTML(policies[item.policy_mode] || item.policy_mode)}</span>`;
+}
+
+function proposalHTML(item) {
+  const p = item.presentation;
+  if (p.journal.length) {
+    return `<details><summary>Proposed journal · ${p.journal.length} lines</summary>
+      <table class="candidate-table journal-table"><caption>Draft entries</caption>
+      <thead><tr><th scope="col">Account</th><th scope="col">Debit</th><th scope="col">Credit</th></tr></thead>
+      <tbody>${p.journal.map(line => `<tr>
+        <th scope="row">${escapeHTML(line.account)} <span>${escapeHTML(line.name)}</span></th>
+        <td>${escapeHTML(line.debit || "Missing")}</td><td>${escapeHTML(line.credit || "Missing")}</td>
+      </tr>`).join("")}</tbody></table></details>`;
+  }
+  if (p.candidates.length) {
+    return `<table class="candidate-table"><caption>Tied candidates · none selected</caption>
+      <thead><tr><th scope="col">Reference</th><th scope="col">Score</th></tr></thead>
+      <tbody>${p.candidates.map(c => `<tr><td>${escapeHTML(c.reference)}</td>
+        <td>${escapeHTML(c.score)}</td></tr>`).join("")}</tbody></table>`;
+  }
+  const explanations = item.packet.selected_candidate?.explanations || [];
+  return explanations.length ? `<details><summary>Why this match was proposed</summary>
+    <ul>${explanations.map(line => `<li>${escapeHTML(line)}</li>`).join("")}</ul></details>` : "";
+}
+
+function reviewFeedback(message, error = false) {
+  $("review-feedback").textContent = message;
+  $("review-feedback").dataset.error = String(error);
+}
+
+function currentDraft() {
+  return {outcome: $("review-outcome").value, note: $("review-note").value};
+}
+
+function renderDetail(item, draft = null) {
+  const p = item.presentation;
+  const reviews = item.reviews;
+  const blocked = !item.integrity_verified || !state.run.integrity_verified;
+  const outcomes = item.policy_mode === "forbidden" ? ["needs_changes", "rejected"]
+    : ["reviewed", "needs_changes", "rejected"];
+  $("case-detail").innerHTML = `
+    <div class="detail-heading">
+      <p id="outside-filter" class="warning" hidden>This case is outside the current filters.</p>
+      <div class="case-tags">${policyBadge(item)}<span class="badge">${escapeHTML(labels[item.review_status])}</span></div>
+      <h3>${escapeHTML(p.party || "Case evidence")}</h3>
+      <p class="muted">${escapeHTML(p.reference || item.case_id)} · ${item.kind === "bank_reconciliation" ? "Bank transaction" : "Supplier invoice"}</p>
+      ${p.amount ? `<div class="detail-amount">${escapeHTML(p.amount)}</div>` : ""}
+    </div>
+    <div class="detail-body">
+      <div class="decision" data-severity="${escapeHTML(p.severity)}">
+        <strong>${escapeHTML(p.title)}</strong>${escapeHTML(p.reason)}
+      </div>
+      <dl class="facts">${p.facts.map(fact => `<div><dt>${escapeHTML(fact.label)}</dt>
+        <dd>${escapeHTML(fact.value)}</dd></div>`).join("")}</dl>
+      ${p.findings.length ? `<details ${item.policy_mode === "forbidden" ? "open" : ""}>
+        <summary>Risk and validation findings (${p.findings.length})</summary>
+        <ul>${p.findings.map(message => `<li>${escapeHTML(message)}</li>`).join("")}</ul></details>` : ""}
+      ${proposalHTML(item)}
+      ${blocked ? '<p class="error-box">Evidence checks failed. Restore a verified backup before reviewing.</p>' : `
+        <form id="review-form" class="review-form">
+          <h4>Record a local review</h4>
+          <p>Original policy stays in force. Saving a review does not authorize financial actions.</p>
+          <fieldset id="review-fields">
+            <label>Outcome<select id="review-outcome">
+              ${outcomes.map(outcome => `<option value="${outcome}">${labels[outcome]}</option>`).join("")}
+            </select></label>
+            <label>Review note<textarea id="review-note" maxlength="2000" required
+              placeholder="What did you verify, or what needs to change?"></textarea></label>
+            <div class="review-actions">
+              <button class="primary" id="save-review" type="submit">Save review</button>
+              <button id="clear-note" class="text-button" type="button">Clear note</button>
+              <button id="continue-review" class="text-button" type="button" hidden>Next pending case →</button>
+            </div>
+            <p>Local operator · Revision ${escapeHTML(item.review_revision)}</p>
+            <p id="review-feedback" role="status"></p>
+            <button type="button" id="reload-review" hidden>Load latest review and keep my note</button>
+          </fieldset>
+        </form>`}
+      <div class="review-history">
+        <h4 id="history-title" tabindex="-1">Saved review history</h4>
+        ${reviews.length ? `<ol reversed>${[...reviews].reverse().map(review => `<li>
+          <strong>${escapeHTML(labels[review.outcome])}</strong> · ${escapeHTML(dateText(review.decided_at))}
+          <p>${escapeHTML(review.note)}</p></li>`).join("")}</ol>` : '<p>No review recorded for this case.</p>'}
+      </div>
+      <details><summary>Source packet and accounting proposal</summary><pre>${escapeHTML(item.source_json)}</pre></details>
+      <details><summary>Evidence identity</summary><p class="muted">SHA-256 of this saved case packet</p>
+        <pre>${escapeHTML(item.evidence_hash)}</pre></details>
+    </div>`;
+
+  state.dirty = Boolean(draft?.note.trim());
+  if (blocked) return;
+  const outcome = draft?.outcome || item.review_status;
+  if (outcomes.includes(outcome)) $("review-outcome").value = outcome;
+  $("review-note").value = draft?.note || "";
+  $("review-note").addEventListener("input", () => {
+    state.dirty = Boolean($("review-note").value.trim());
+    if ($("reload-review").hidden) reviewFeedback(state.dirty ? "Unsaved note" : "");
+  });
+  $("clear-note").addEventListener("click", () => {
+    $("review-note").value = "";
+    state.dirty = false;
+    if ($("reload-review").hidden) reviewFeedback("");
+    $("review-note").focus();
+  });
+  $("reload-review").addEventListener("click", () => selectCase(item.case_id, currentDraft()));
+  $("continue-review").addEventListener("click", goToNext);
+  $("review-form").addEventListener("submit", event => {
+    event.preventDefault();
+    if (!state.busy && !$("save-review").disabled) saveReview(item);
   });
 }
-function renderAudit() {
-  const events=state.run.audit || state.run.audit_events || [];
-  $("audit-list").innerHTML=events.length ? `<ol class="audit-events">${events.map(event=>`<li><span>${escapeHTML(String(event.event_type || event.type || event.action || "Audit event").replaceAll("_"," "))}${event.case_id?` · ${escapeHTML(event.case_id)}`:""}</span><time>${escapeHTML(dateText(event.created_at || event.timestamp))}</time></li>`).join("")}</ol>` : '<p class="muted">The complete run audit is included in the evidence export.</p>';
+
+async function saveReview(item) {
+  const {outcome, note} = currentDraft();
+  if (!note.trim()) {
+    reviewFeedback("Add a review note before saving.", true);
+    $("review-note").focus();
+    return;
+  }
+  const runId = state.run.run_id;
+  busy(true);
+  clearExport();
+  clearBackup();
+  reviewFeedback("Saving your assessment…");
+  try {
+    const updated = await api(pathFor(runId, item.case_id) + "/review",
+      {outcome, note: note.trim(), expected_revision: item.review_revision});
+    state.dirty = false;
+    mergeCase(updated);
+    try {
+      state.run = await api(pathFor(runId));
+      await refreshHistory();
+      feedback("Review and audit event saved. Financial policy is unchanged.");
+    } catch (_) {
+      feedback("Review saved. Use Refresh to update the overview.", true);
+    }
+    renderDetail(updated);
+    renderRun();
+    if ($("review-feedback")) reviewFeedback(`Review saved · Revision ${updated.review_revision}`);
+  } catch (error) {
+    reviewFeedback(error.message, true);
+    if (error.code === "stale_review") {
+      $("save-review").disabled = true;
+      $("reload-review").hidden = false;
+    }
+  } finally {
+    busy(false);
+    if ($("reload-review")?.hidden === false) $("reload-review").focus();
+    else $("save-review")?.focus({preventScroll: true});
+  }
 }
-$("sample-run").addEventListener("click",async()=>{if(state.busy||!canLeave()) return;busy(true);try{const bundle=await api("/api/sample");busy(false);await startRun(bundle);}catch(error){busy(false);feedback(error.message,true);}});
-$("bundle-file").addEventListener("change",async event=>{const file=event.target.files[0];if(!file)return;if(file.size>1800000){feedback("Use a synthetic JSON bundle smaller than 1.8 MB.",true);event.target.value="";return;}try{await startRun(JSON.parse(await file.text()));}catch(error){feedback(`Could not import the bundle: ${error.message}`,true);event.target.value="";}});
-$("case-search").addEventListener("input",()=>{if(state.run)renderCases();});
-$("case-filter").addEventListener("change",()=>{if(state.run)renderCases();});
-$("refresh").addEventListener("click",async()=>{if(!canLeave())return;try{await refreshHistory();if(state.run)await loadRun(state.run.run_id);}catch(error){feedback(error.message,true);}});
-$("export-run").addEventListener("click",async event=>{
-  event.preventDefault();
-  if(state.dirty || state.busy){feedback(state.dirty?"Save or clear your review note before exporting the saved evidence.":"Wait for the current operation before exporting.",true);return;}
-  busy(true);feedback("Verifying saved evidence before preparing the export…");
+
+function renderAudit() {
+  const events = state.run.audit;
+  $("audit-list").innerHTML = `<ol class="audit-events">${events.map(event => `
+    <li><span>${escapeHTML(event.event_type.replaceAll("_", " "))}${event.case_id ? ` · ${escapeHTML(event.case_id)}` : ""}</span>
+    <time>${escapeHTML(dateText(event.created_at))}</time></li>`).join("")}</ol>`;
+}
+
+async function prepareExport() {
+  if (!canLeave()) return;
+  busy(true);
+  clearExport();
+  feedback("Verifying saved evidence…");
   try {
-    const exported=await api(pathFor(state.run.run_id)+"/export");
-    if(!exported.integrity_verified)throw new Error("Evidence checks failed; export is blocked.");
-    clearExport(); const json=JSON.stringify(exported,null,2);
-    exportUrl=URL.createObjectURL(new Blob([json],{type:"application/json"}));
-    $("download-export").href=exportUrl;$("download-export").download=`accounting-evidence-${state.run.run_id}.json`;
-    $("export-summary").textContent=`${exported.cases.length} cases · ${exported.reviews.length} review record${exported.reviews.length===1?"":"s"} · ${exported.audit.length} audit events · Evidence checks passed`;
-    $("export-json").textContent=json;$("export-preview").hidden=false;$("export-title").focus();
-    feedback("Evidence package prepared from saved records. Inspect it here or download the JSON.");
-  }catch(error){feedback(error.message,true);}finally{busy(false);}
-});
-window.addEventListener("beforeunload",event=>{if(state.dirty){event.preventDefault();event.returnValue="";}});
-$("backup-workspace").addEventListener("click",async()=>{
-  if(state.busy || !canLeave())return;
-  busy(true); clearBackup(); $("backup-feedback").textContent="Checking and packaging saved work…";
+    const text = await (await request(pathFor(state.run.run_id) + "/export")).text();
+    const exported = JSON.parse(text);
+    if (!exported.integrity_verified) throw new Error("Evidence checks failed. Export is blocked.");
+    // A JS round-trip can change 1.0 to 1 and round large integers, invalidating the content hash.
+    state.exportUrl = URL.createObjectURL(new Blob([text], {type: "application/json"}));
+    $("download-export").href = state.exportUrl;
+    $("download-export").download = `accounting-evidence-${state.run.run_id}.json`;
+    $("export-summary").textContent = `${exported.cases.length} cases · ${exported.reviews.length} review records · ${exported.audit.length} audit events · Evidence checks passed`;
+    $("export-json").textContent = text;
+    $("export-preview").hidden = false;
+    $("export-title").focus();
+    feedback("Evidence package prepared from saved records.");
+  } catch (error) {
+    feedback(error.message, true);
+  } finally {
+    busy(false);
+  }
+}
+
+async function prepareBackup() {
+  if (!canLeave()) return;
+  busy(true);
+  clearBackup();
+  $("backup-feedback").textContent = "Checking and packaging saved work…";
   try {
-    const response=await fetch("/api/workspace/backup",{cache:"no-store"});
-    if(!response.ok) {const result=await response.json();throw new Error(result.error || "Backup could not complete.");}
-    backupUrl=URL.createObjectURL(await response.blob());
-    $("download-backup").href=backupUrl; $("download-backup").download="accounting-workspace.zip"; $("download-backup").hidden=false;
-    $("backup-feedback").textContent="Verified backup ready. Save the ZIP to keep a recovery copy.";
+    const response = await request("/api/workspace/backup");
+    state.backupUrl = URL.createObjectURL(await response.blob());
+    $("download-backup").href = state.backupUrl;
+    $("download-backup").download = "accounting-workspace.zip";
+    $("download-backup").hidden = false;
+    $("backup-feedback").textContent = "Verified backup ready. Save the ZIP to keep a recovery copy.";
     $("download-backup").focus();
-  }catch(error){$("backup-feedback").textContent=error.message;}finally{busy(false);}
+  } catch (error) {
+    $("backup-feedback").textContent = error.message;
+  } finally {
+    busy(false);
+  }
+}
+
+$("sample-run").addEventListener("click", () => startRun());
+document.querySelector(".skip").addEventListener("click", event => {
+  event.preventDefault();
+  $("workspace").focus();
 });
-(async()=>{try{const session=await api("/api/session");state.token=session.csrf_token;await refreshHistory();busy(false);const id=new URLSearchParams(location.hash.slice(1)).get("run");if(id)await loadRun(id);else if(state.runs.length)await loadRun(state.runs[0].run_id);}catch(error){feedback(`Workspace could not load: ${error.message}`,true);}})();
+$("bundle-file").addEventListener("change", event => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  previewFile(file);
+});
+$("confirm-import").addEventListener("click", () => {
+  if (state.preview) startRun(state.preview.raw);
+});
+$("open-existing").addEventListener("click", () => {
+  if (state.preview?.match) loadRun(state.preview.match.run_id);
+});
+$("cancel-import").addEventListener("click", () => {
+  clearPreview();
+  feedback("Preview dismissed. Nothing was saved.");
+  $("bundle-file").focus();
+});
+$("run-history").addEventListener("click", event => {
+  const button = event.target.closest("[data-run]");
+  if (button) loadRun(button.dataset.run);
+});
+$("case-list").addEventListener("click", event => {
+  const button = event.target.closest("[data-case]");
+  if (button) selectCase(button.dataset.case);
+  if (event.target.id === "clear-cases") $("clear-filters").click();
+});
+$("next-pending").addEventListener("click", goToNext);
+$("case-search").addEventListener("input", renderCases);
+for (const id of ["case-kind", "case-filter", "case-policy"]) $(id).addEventListener("change", renderCases);
+$("clear-filters").addEventListener("click", () => {
+  resetFilters();
+  renderCases();
+  $("case-search").focus();
+});
+document.querySelectorAll("[data-stat]").forEach(button => {
+  button.addEventListener("click", () => {
+    resetFilters(button.dataset.stat);
+    renderCases();
+  });
+});
+$("refresh").addEventListener("click", async () => {
+  if (!canLeave()) return;
+  busy(true);
+  clearExport();
+  clearBackup();
+  try {
+    await refreshHistory();
+  } catch (error) {
+    feedback(error.message, true);
+    return;
+  } finally {
+    busy(false);
+  }
+  const id = state.run?.run_id || state.runs[0]?.run_id;
+  if (id) await loadRun(id, state.selected);
+});
+$("export-run").addEventListener("click", prepareExport);
+$("backup-workspace").addEventListener("click", prepareBackup);
+window.addEventListener("beforeunload", event => {
+  if (state.dirty) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
+});
+
+async function init() {
+  try {
+    state.token = (await api("/api/session")).csrf_token;
+    await refreshHistory();
+    busy(false);
+    const params = new URLSearchParams(location.hash.slice(1));
+    const id = params.get("run");
+    if (id) await loadRun(id, params.get("case"));
+    else if (state.runs.length) await loadRun(state.runs[0].run_id);
+    $("empty-workspace").hidden = Boolean(state.run);
+  } catch (error) {
+    feedback(`Workspace could not load. ${error.message}`, true);
+  }
+}
+init();

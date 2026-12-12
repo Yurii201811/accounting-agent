@@ -112,6 +112,7 @@ class LocalIntakeTests(unittest.TestCase):
             ("amounts", {"gross": "-1.00"}), ("extraction_confidence", "NaN"),
             ("extraction_confidence", 1.1), ("supplier_org_number", 42),
             ("period_locked", "false"), ("vat_rate", "1e999999"),
+            ("due_date", "2026-02-31"), ("invoice_date", "20260501"), ("field_confidence", []),
         ):
             with self.subTest(key=key, invalid=invalid):
                 invoice["mock_extraction"] = {**fields, key: invalid}

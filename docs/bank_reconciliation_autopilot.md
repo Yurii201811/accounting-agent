@@ -32,6 +32,15 @@ Each bank transaction contains:
 
 Open match targets live in `fixtures/bank_reconciliation/open_items.json` and use `target_type` to distinguish customer invoice, supplier invoice, receipt, and voucher candidates.
 
+The fixture loader and local workspace require signed integers for
+`amount_minor` and any supplied `remaining_amount_minor`. Booleans, strings
+and floating-point values fail validation. Use calendar dates in `YYYY-MM-DD`
+form and text identifiers without surrounding whitespace.
+
+Use JSON booleans for `counterparty_known` and `metadata.bank_details_changed`.
+An omitted `counterparty_known` on an imported invoice leaves that party
+unconfirmed. An alternate reference list must contain non-empty strings.
+
 ## Fixture Scenarios
 
 The current fixture set covers:

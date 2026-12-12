@@ -29,6 +29,11 @@ def _check_invoice(row: dict[str, Any]) -> None:
                 "due_date", "description", "bankgiro", "iban", "currency"):
         if fields.get(key) is not None and not isinstance(fields[key], str):
             raise ValueError(f"mock_extraction.{key} must be text")
+    for key in ("invoice_date", "due_date"):
+        if fields.get(key) and not _valid_date(fields[key]):
+            raise ValueError(f"mock_extraction.{key} must be a valid YYYY-MM-DD date")
+    if not isinstance(fields.get("field_confidence", {}), dict):
+        raise ValueError("field_confidence must be an object")
     confidence = fields.get("extraction_confidence", 0.5)
     if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
         raise ValueError("extraction_confidence must be a number between 0 and 1")
@@ -55,6 +60,13 @@ def _check_invoice(row: dict[str, Any]) -> None:
     rate = as_decimal(extracted.get("vat_rate"))
     if rate is not None and not 0 <= rate <= 100:
         raise ValueError("vat_rate must be a percentage from 0 to 100")
+
+
+def _valid_date(value: Any) -> bool:
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except (TypeError, ValueError):
+        return False
 
 
 def _bank_total(minor: int, currency: str) -> str:
@@ -84,11 +96,7 @@ def inspect_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     for key, expected in (("client_id", SYNTHETIC_CLIENT_ID), ("entity_id", SYNTHETIC_ENTITY_ID)):
         if bundle.get(key) != expected:
             issue(key, f"Use the fixed synthetic scope {expected}")
-    try:
-        value = bundle.get("evaluation_date")
-        if date.fromisoformat(value).isoformat() != value:
-            raise ValueError
-    except (TypeError, ValueError):
+    if not _valid_date(bundle.get("evaluation_date")):
         issue("evaluation_date", "Use a valid YYYY-MM-DD date")
 
     counts: dict[str, int] = {}

@@ -48,7 +48,21 @@ def _present_case(case: dict) -> dict:
     item = prioritized[0] if prioritized else None
     if item and item.context:
         context = item.context
+    findings = [
+        *((packet.get("risk") or {}).get("flags") or []),
+        *(packet.get("risk_findings") or []),
+        *((packet.get("journal_validation") or {}).get("issues") or []),
+    ]
+    messages = list(dict.fromkeys(
+        finding["message"] for finding in findings
+        if isinstance(finding, dict) and isinstance(finding.get("message"), str)
+    ))
+    currency = (packet.get("extracted_fields") or {}).get("currency")
+    entries = (packet.get("accounting_proposal") or {}).get("entries") or []
     result = dict(case)
+    if "reviews" in case:
+        # The viewer must not reconstruct source values through JS floating point.
+        result["source_json"] = json.dumps(packet, ensure_ascii=False, allow_nan=False, indent=2)
     result["presentation"] = {
         "party": context.party, "reference": context.reference, "amount": context.amount,
         "title": item.title if item else "Local draft prepared",
@@ -56,6 +70,16 @@ def _present_case(case: dict) -> dict:
         "severity": item.severity if item else "low",
         "facts": [{"label": f.label, "value": f.value} for f in context.facts],
         "candidates": [{"reference": ref, "score": score} for ref, score in context.candidates],
+        "findings": messages,
+        "journal": [
+            {
+                "account": entry.get("account"),
+                "name": entry.get("account_name"),
+                "debit": _review_amount(entry.get("debit"), currency),
+                "credit": _review_amount(entry.get("credit"), currency),
+            }
+            for entry in entries
+        ],
     }
     return result
 
@@ -91,7 +115,8 @@ def create_server(data_dir: str | Path, *, port: int = 8767) -> ThreadingHTTPSer
             self.wfile.write(body)
 
         def _json(self, status: int, payload: object, *, download: str | None = None) -> None:
-            self._send(status, json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(), "application/json; charset=utf-8", download=download)
+            body = json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2 if download else None)
+            self._send(status, body.encode(), "application/json; charset=utf-8", download=download)
 
         def _host_valid(self) -> bool:
             port_value = self.server.server_address[1]
@@ -130,7 +155,9 @@ def create_server(data_dir: str | Path, *, port: int = 8767) -> ThreadingHTTPSer
                     self._asset("system.html", "text/html; charset=utf-8")
                 elif not write and route == ["favicon.ico"]:
                     self._asset("favicon.svg", "image/svg+xml")
-                elif not write and len(route) == 2 and route[0] == "assets" and route[1] in {"system.js", "system.css", "tokens.css", "favicon.svg"}:
+                elif not write and len(route) == 2 and route[0] == "assets" and route[1] in {
+                    "system.js", "review_queue.js", "system.css", "tokens.css", "favicon.svg"
+                }:
                     name = route[1]
                     content_type = {"js": "text/javascript", "css": "text/css", "svg": "image/svg+xml"}[name.rsplit(".", 1)[1]]
                     self._asset(name, content_type)

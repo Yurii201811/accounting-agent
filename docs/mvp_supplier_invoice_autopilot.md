@@ -68,11 +68,15 @@ packet requires accountant review and asks for bank-detail verification.
 Changed bank details retain the existing escalation requirement. These checks
 use the synthetic registry; they do not verify identities or accounts externally.
 
-Invoice amounts and VAT rates must be finite decimal values. Malformed values,
-`NaN`, infinities, and amounts that cannot be represented at the currency's
-two-decimal extraction precision are normalized to missing values. The local
-packet is still produced, but it requires human review or correction before
-use instead of passing invalid values into VAT or accounting arithmetic.
+Invoice amounts and VAT rates must be finite decimal values. Extraction uses
+the registered currency precision, including zero decimal places for JPY, two
+for SEK and three for KWD. Trailing zeros are accepted. The fixture extractor
+treats malformed values, infinities and amounts that would require rounding as
+missing evidence. The resulting packet requires human review or correction.
+
+The [workspace import check](local_system.md#input-contract) catches malformed
+or over-precise supplied amounts before a run starts. Enter decimal amounts as
+strings. A missing amount can still be assessed in the review workflow.
 
 ## Packet Contents
 

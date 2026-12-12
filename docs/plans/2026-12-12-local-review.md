@@ -21,3 +21,26 @@ merge or a change to the default branch for this work.
 Keep existing databases, review history, policy decisions, and the direct API's
 failed-run audit trail. No provider integration, financial action, deployment,
 or real data is part of this change.
+
+## Verified checkpoint
+
+The implementation and local verification are complete. The
+[workspace guide](../local_system.md) covers the preview and review flow.
+The [operations guide](../local_release_operations.md) covers offline checks
+and recovery.
+
+| Check | Result |
+| --- | --- |
+| `python3.11 scripts/verify_release.py` and `python3.14 scripts/verify_release.py` | Each passed 379 Python tests, 11 accounting controls, JavaScript syntax and 5 queue tests |
+| Installed package | All 67 application files matched the checkout. A clean install outside the source tree reopened the workspace |
+| Browser intake | An invalid file produced row guidance without a saved run. An identical file offered the existing run or a separate run |
+| Browser review | Combined filters isolated the partial payment. Two tabs exercised a stale revision, retained the note and saved a second assessment. The sidebar, totals and audit agreed after recovery |
+| Evidence handoff | The downloaded 35-case JSON with two reviews and four audit events passed the installed offline verifier |
+| Backup and restore | Two runs, 70 cases, four reviews and eight audit events survived restoration with identical exports |
+| Browser layout | In-app browser checks at 320, 390, 1366 and 1440 pixels showed no horizontal page overflow or console errors |
+
+These are synthetic checks. The sample has 14 cases awaiting review and 21
+local drafts. The whole-bundle match does not cover partially overlapping runs.
+A useful next test is to automate the two-tab conflict and download checks
+across browser engines. Hosted check results belong to the pushed revision in
+GitHub Actions. No deployment is part of this checkpoint.

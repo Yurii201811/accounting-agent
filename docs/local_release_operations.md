@@ -5,7 +5,7 @@ processing, authenticate accounting signoffs, or enable external financial work.
 
 ## Verify a candidate
 
-Requirements: Python 3.11+ and Node.js for the JavaScript syntax check. The
+The release checks require Python 3.11+ and Node.js 18+ for JavaScript tests. The
 application itself has no Node.js runtime requirement.
 
 ```bash
@@ -14,7 +14,7 @@ python3 -m accounting_agent.cli check-workspace --data-dir .local/system
 ```
 
 The release gate executes all unit/integration tests, all v1 control checks, and
-the application JavaScript syntax check. It fails if a check fails or a required
+the application JavaScript syntax and review queue tests. It fails if a check fails or a required
 tool is missing. Its JSON report is local test evidence, not hosted CI or
 production acceptance. The GitHub workflow runs the same gate on Python 3.11
 and 3.14 when these changes are published.
@@ -26,6 +26,31 @@ exports and backups perform those additional relationship and hash checks.
 The `check-workspace` command opens the application store and therefore also
 performs normal startup recovery of abandoned processing runs. The HTTP health
 endpoint only reads the already-open workspace.
+
+## Check an import or handoff offline
+
+Use the actual saved filename for each command. Neither command creates or
+opens a workspace, contacts a provider, or changes review records.
+
+```bash
+python3 -m accounting_agent.cli validate-bundle --input synthetic-accounting-bundle.json
+python3 -m accounting_agent.cli verify-evidence --input accounting-evidence-package.json
+```
+
+`validate-bundle` reports input errors by array and zero-based position.
+On success it includes the canonical input hash, row counts and net bank
+movement for each currency. Only the browser preview checks existing history.
+
+`verify-evidence` recomputes the package hash and checks the embedded input,
+case identities, policy projections, review revisions, decision hashes and
+audit sequence. Keep the original JSON file. Spreadsheet imports and other
+tools can alter numeric values or their types. The browser downloads the
+server's JSON directly to preserve those values. Success reports the run
+status, counts and SHA-256 digest. A failed run can have a consistent audit
+trail, so read the status separately. Hashes establish internal consistency.
+They do not authenticate the author or prove accounting correctness.
+
+Both commands exit 0 on success and 2 on invalid input or failed checks.
 
 ## Create a recovery copy
 

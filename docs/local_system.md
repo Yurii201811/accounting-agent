@@ -6,11 +6,12 @@ financial execution remains disabled.
 
 ```mermaid
 flowchart LR
-  A[Synthetic JSON intake] --> B[Validate complete bundle]
-  B --> C[Supplier and bank pipelines]
+  A[Synthetic JSON intake] --> B[Preview input and identify row errors]
+  B -->|Start run and revalidate| C[Supplier and bank pipelines]
   C --> D[Persist cases and source packets]
   D --> E[Human local review]
   E --> F[Evidence and audit export]
+  F --> H[Verify offline]
   D <--> S[(SQLite run store)]
   E <--> S
   S --> G[Reopen after restart]
@@ -27,14 +28,31 @@ python3 -m accounting_agent.cli serve --data-dir .local/system --port 8767
 ```
 
 Open `http://127.0.0.1:8767/`. Choose **Run sample month** or **Import synthetic
-JSON**. The sample download provides the accepted bundle format. Processing is
-synchronous for a bounded local dataset; the UI shows progress until the saved
-run or an error returns. Earlier runs remain available in Work history.
+JSON**. The sample starts immediately. A file import first checks the original
+JSON without saving it. Correct any reported rows and select the file again.
+For example, `bank_transactions[0]` means the first bank row. A valid preview
+shows row counts, evaluation date and net bank movement per currency. It
+does not run the accounting pipelines or predict policy outcomes.
 
-Search cases by counterparty, reference, amount, or case identifier. Filter by
-review state or local drafts. Open a case to inspect exact amounts, proposed
-matches, risk findings, the source packet, and its evidence hash. A case review
-requires a note. Unsaved notes prevent accidental case switching.
+Choose **Start this run** to process the checked input. If an identical
+canonical bundle has already completed, **Open saved run** reopens the most
+recent match. **Create separate run** starts a fresh assessment with its own
+history. This check compares the whole input, including its name. It cannot
+detect partial overlap or allocate balances across runs. Work history shows
+the number of pending reviews and requests for changes in each run.
+
+The totals above the queue are shortcuts. Each sets a fresh filter across the
+whole run. To narrow it further, combine work type, status and policy with a
+search for a counterparty, reference, amount, journal account, date, risk
+finding or case identifier. **Next pending** cycles through visible unreviewed
+cases. It skips the current case, wraps at the end and leaves every outcome
+unchanged. A selected case stays visible if its status leaves the filter after
+saving. **Reset filters** restores the full queue.
+
+Open a case to inspect proposed debit and credit lines, bank match explanations,
+validation findings, source evidence and its hash. The local URL includes both
+the saved run and case so a reload returns to the same record. Notes are held
+in the current tab until saved. Switching cases with an unsaved note is blocked.
 
 The three local outcomes are **reviewed**, **needs changes**, and **rejected**.
 Blocked cases cannot be marked reviewed. A local review does not discharge
@@ -53,7 +71,7 @@ states and policy restrictions.
 
 ## Input contract
 
-Download `/api/sample` for a complete example. Its top-level fields are:
+Download `/api/sample` for a complete example. The bundle uses these top-level fields.
 
 | Field | Purpose |
 | --- | --- |
@@ -66,13 +84,27 @@ Download `/api/sample` for a complete example. Its top-level fields are:
 | `bank_transactions` | Bank rows with explicit currency and signed minor units |
 | `open_items` | Open invoice, receipt, or voucher matching targets |
 
-The HTTP request limit is 2 MB. The browser accepts bundle files below 1.8 MB
+Each array can contain up to 200 objects. Include at least one supplier invoice
+or bank transaction. Use unique, non-empty text identifiers and calendar dates
+in `YYYY-MM-DD` form. Duplicate JSON keys, repeated transaction or open-item IDs,
+colliding transaction filenames and identical supplier rows fail validation.
+Different rows that look like duplicate invoices still go through risk review.
+
+Use signed integer minor units for bank and open-item amounts. Use decimal
+strings or whole integers for supplied invoice amounts. An invoice amount must
+fit its currency without rounding. Missing invoice evidence still goes through
+the review pipeline. The supplier workflow does not accept negative credit
+notes. Use JSON booleans for `counterparty_known`, `period_locked` and
+`metadata.bank_details_changed`. An omitted counterparty declaration on an
+imported open invoice leaves the counterparty unconfirmed.
+
+The HTTP request limit is 2 MB. The browser accepts bundle files up to 1.8 MB
 to leave room for the request envelope. Arbitrary PDFs, real bank exports,
 credentials, and real client files are not supported. The synthetic marker is
 an explicit input declaration, not an automated privacy classifier.
 
-Invalid bundles produce no partially persisted cases. Failed runs retain their
-failure state for inspection. A request key is bound to the exact canonical
+Preview creates no records. A direct run request validates again and retains
+failed runs for inspection without partially persisted cases. A request key is bound to the exact canonical
 input hash: retrying the same key and input returns the existing run, while
 reusing a key for different input is rejected.
 
@@ -90,7 +122,8 @@ application does not implement an alternate accounting engine.
 | `GET /api/health` | Check storage readiness; returns 503 when unavailable |
 | `GET /api/workspace/backup` | Download a verified ZIP of all saved workspace data |
 | `GET /api/sample` | Download a synthetic bundle |
-| `GET /api/runs` | List saved runs |
+| `POST /api/intake/preview` | Check `{bundle}` and return validity, row issues, counts and any exact completed match |
+| `GET /api/runs` | List saved runs with case, pending and needs-changes counts |
 | `POST /api/runs` | Submit `{bundle, request_key}` |
 | `GET /api/runs/{run_id}` | Read saved cases and run state |
 | `GET /api/runs/{run_id}/cases/{case_id}` | Read full case evidence and review history |
@@ -103,9 +136,10 @@ checks the loopback Host and same-origin browser requests. Static routes are an
 explicit asset list; neither export nor the HTTP server serves arbitrary paths.
 
 Concurrent review changes are protected by an expected revision. A stale save
-is rejected instead of overwriting another review. Reload the saved case before
-submitting a revised assessment. Both the review and its audit event are saved
-in one transaction.
+returns HTTP 409 with code `stale_review`. Select **Load latest review and keep
+my note**, compare the saved history with your draft, then explicitly save a
+new revision if appropriate. There is no automatic retry or merge. Both the
+review and its audit event are saved in one transaction.
 
 Multi-query reads use one SQLite snapshot, so a concurrent review cannot produce
 an export with old case status and new review history. Export validation checks

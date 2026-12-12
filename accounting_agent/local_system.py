@@ -451,7 +451,8 @@ class LocalAccountingSystem:
         errors = integrity_errors(payload)
         if _sha256_text(row["bundle_json"]) != row["bundle_hash"] and "bundle_hash_mismatch" not in errors:
             errors.append("bundle_hash_mismatch")
-        if audit and audit[0]["payload"].get("request_key") != row["request_key"]:
+        if audit and (not isinstance(audit[0]["payload"], dict)
+                      or audit[0]["payload"].get("request_key") != row["request_key"]):
             errors.append("request_key_mismatch")
         payload["integrity_verified"] = not errors
         payload["integrity_errors"] = errors
